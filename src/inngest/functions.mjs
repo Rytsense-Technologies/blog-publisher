@@ -11,6 +11,7 @@
  * Inngest client or runtime.
  */
 import { inngest } from './client.mjs'
+import { redact, withRetries } from '../util/misc.mjs'
 
 export function createImportHandler({ pipeline, store, logger }) {
   return async function importAndAnalyzeHandler({ event, step }) {
@@ -50,13 +51,31 @@ export function createPublishHandler({ pipeline, store, logger }) {
       const claimed = await store.claim(jobId, [job.status], { status: 'publishing', lastError: null })
       if (!claimed) return { jobId, skipped: true, reason: 'BUSY' }
 
-      await pipeline.resetStagesForPublish(jobId, claimed)
+      // Everything from here on must leave the job in a known, non-stuck state. resetStagesForPublish
+      // is inside this try too (not just runPublish/confirmAlreadyPublished) — a transient Neon error
+      // during the stage-reset writes must not leave the job stranded in "publishing" with no status
+      // that any recovery path (retry, delete) will accept.
       try {
+        await pipeline.resetStagesForPublish(jobId, claimed)
         if (claimed.sanityDocumentId) await pipeline.confirmAlreadyPublished(jobId, claimed)
         else await pipeline.runPublish(jobId, user)
       } catch (err) {
-        logger.error('publish crashed', { job: jobId, error: err.message })
-        await store.update(jobId, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
+        const safeMessage = redact(err.message)
+        logger.error('publish crashed', { job: jobId, error: safeMessage })
+        const lastError = { message: safeMessage, code: err.code || 'CRASH', recoverable: true, stage: err.stage || 'unknown' }
+        try {
+          await withRetries(() => store.update(jobId, { status: 'failed', lastError }))
+        } catch (recoveryErr) {
+          // The recovery write itself failed (Neon unreachable) — never report this as handled.
+          // The job stays stuck in "publishing" for now; throwing lets Inngest mark this run
+          // failed (visible to retry/investigate) instead of silently swallowing the problem.
+          logger.error('publish recovery update failed — job may be stuck in "publishing"', {
+            job: jobId,
+            originalError: safeMessage,
+            recoveryError: redact(recoveryErr.message),
+          })
+          throw recoveryErr
+        }
       }
       return { jobId }
     })

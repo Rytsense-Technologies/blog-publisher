@@ -50,6 +50,24 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/**
+ * Retries an async operation a few times with a short backoff, then re-throws the last error.
+ * For recovery writes after a crash (marking a job "failed" so it doesn't get stuck) — a
+ * transient database blip shouldn't cost a job its only chance to be marked recoverable.
+ */
+export async function withRetries(fn, { attempts = 3, delayMs = 50 } = {}) {
+  let lastErr
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn()
+    } catch (err) {
+      lastErr = err
+      if (i < attempts - 1) await sleep(delayMs * (i + 1))
+    }
+  }
+  throw lastErr
+}
+
 export function normalizeLabel(text) {
   return String(text || '').trim().toLowerCase().replace(/\s+/g, ' ').replace(/[:：]\s*$/, '')
 }

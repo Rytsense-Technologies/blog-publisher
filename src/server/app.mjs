@@ -12,7 +12,7 @@ import path from 'node:path'
 import { TOOL_ROOT, missingSettings } from '../config.mjs'
 import { createRateLimiter } from './rateLimit.mjs'
 import { extractDocumentId } from '../google/docUrl.mjs'
-import { PublisherError, redact } from '../util/misc.mjs'
+import { PublisherError, redact, withRetries } from '../util/misc.mjs'
 import { useInngest } from '../inngest/dispatch.mjs'
 import { useNeonStore } from '../jobs/storeFactory.mjs'
 
@@ -207,7 +207,30 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           // run fetch/extract/validate durably in the background — a Vercel function can't keep
           // running once this response is sent, so that work can't happen inline here.
           const job = await pipeline.createImportJob(docUrl, user)
-          await inngest.send({ name: 'blog/import.requested', data: { jobId: job.id, user } })
+          try {
+            await inngest.send({ name: 'blog/import.requested', data: { jobId: job.id, user } })
+          } catch (err) {
+            // The job row already exists (status "importing") but nothing will ever analyze it —
+            // mark it failed (recoverable, so it can be deleted/retried from the dashboard) rather
+            // than leaving it stuck. Never create a second job as part of this recovery.
+            const safeMessage = redact(err.message)
+            logger.error('inngest dispatch failed for import', { job: job.id, user, error: safeMessage })
+            const lastError = { message: safeMessage || 'Could not schedule the import job.', code: 'DISPATCH_FAILED', recoverable: true, stage: 'dispatch' }
+            try {
+              await withRetries(() => store.update(job.id, { status: 'failed', lastError }))
+            } catch (recoveryErr) {
+              // The recovery write itself failed too — never report this as handled. Log safely
+              // (no credentials, doc content or keys — just the redacted error text) and still
+              // return an error to the caller below; the job is left as "importing" for now.
+              logger.error('import recovery update failed after dispatch failure', {
+                job: job.id,
+                user,
+                dispatchError: safeMessage,
+                recoveryError: redact(recoveryErr.message),
+              })
+            }
+            throw new PublisherError('Could not schedule the import. Please try again.', { code: 'DISPATCH_FAILED', status: 503, recoverable: true })
+          }
           logger.info('import requested (inngest)', { job: job.id, user })
           return send(res, 202, job)
         }

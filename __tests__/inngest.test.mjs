@@ -127,6 +127,82 @@ describe('Inngest publish handler', () => {
     expect(result).toMatchObject({ skipped: true, reason: 'NOT_FOUND' })
   })
 
+  describe('C1 regression: a transient failure during stage reset must not leave the job stuck in "publishing"', () => {
+    it('a failure during resetStagesForPublish (before runPublish even starts) still transitions the job to failed', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const ready = await readyJob(t)
+      t.store.stage = () => {
+        throw Object.assign(new Error('ECONNRESET talking to Neon (transient)'), { code: 'ETRANSIENT' })
+      }
+      const logs = []
+      const logger = { info() {}, warn() {}, error: (msg, meta) => logs.push({ msg, meta }) }
+      const publishHandler = createPublishHandler({ pipeline: t.pipeline, store: t.store, logger })
+      await publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep })
+
+      const after = t.store.get(ready.id)
+      expect(after.status).toBe('failed') // not stuck in "publishing"
+      expect(after.lastError).toMatchObject({ code: 'ETRANSIENT', recoverable: true })
+      expect(after.lastError.message).toMatch(/ECONNRESET/)
+      expect(t.sanity.calls.create).toBe(0) // never got far enough to touch Sanity
+      expect(logs.some((l) => l.msg === 'publish crashed')).toBe(true)
+    })
+
+    it('a stage-reset failure never leaks credential-shaped text into the stored error, even if the thrown message had some', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const ready = await readyJob(t)
+      t.store.stage = () => {
+        throw new Error('connection failed: postgres://neondb_owner:SuperSecret123@ep-some-host.neon.tech/neondb')
+      }
+      const publishHandler = createPublishHandler({ pipeline: t.pipeline, store: t.store, logger: console })
+      await publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep })
+
+      const after = t.store.get(ready.id)
+      expect(after.status).toBe('failed')
+      expect(after.lastError.message).not.toContain('SuperSecret123')
+      expect(after.lastError.message).not.toContain('neondb_owner')
+      expect(after.lastError.message).toContain('[redacted]')
+    })
+
+    it('retrying (a fresh event) after a recovered stage-reset failure succeeds without a duplicate post', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const ready = await readyJob(t)
+      const originalStage = t.store.stage
+      t.store.stage = () => {
+        throw new Error('transient failure')
+      }
+      const publishHandler = createPublishHandler({ pipeline: t.pipeline, store: t.store, logger: console })
+      await publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep })
+      expect(t.store.get(ready.id).status).toBe('failed')
+      expect(t.sanity.docs).toHaveLength(0)
+
+      t.store.stage = originalStage // the transient condition has cleared
+      await publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep })
+      expect(t.store.get(ready.id).status).toBe('sanity_published')
+      expect(t.sanity.docs).toHaveLength(1) // exactly one document, from the retry
+    })
+
+    it('if the recovery write itself also fails, the handler throws instead of reporting success, and says so in the logs', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const ready = await readyJob(t)
+      t.store.stage = () => {
+        throw new Error('stage reset failed')
+      }
+      t.store.update = () => {
+        throw new Error('recovery write failed too — Neon still unreachable')
+      }
+      const logs = []
+      const logger = { info() {}, warn() {}, error: (msg, meta) => logs.push({ msg, meta }) }
+      const publishHandler = createPublishHandler({ pipeline: t.pipeline, store: t.store, logger })
+
+      await expect(publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep })).rejects.toThrow(/recovery write failed/)
+
+      // Never silently reported success: the thrown error above is the proof, and the log says
+      // exactly what happened (and stays redacted even though nothing secret was in this message).
+      expect(logs.some((l) => l.msg.includes('recovery update failed'))).toBe(true)
+      expect(t.sanity.calls.create).toBe(0)
+    })
+  })
+
   it('refuses an invalid job the same way checkPublishable() does for the local publish()', async () => {
     const t = setup({ docJson: sampleBlogDoc({ meta: { Author: 'Nobody' } }) })
     const job = await t.pipeline.createImportJob(DOC_URL, 'ram')
