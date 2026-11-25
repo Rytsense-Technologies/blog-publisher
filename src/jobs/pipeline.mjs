@@ -204,10 +204,18 @@ export function createPipeline(deps) {
     return a
   }
 
-  async function importDoc(rawUrl, user) {
+  /** Just records the job; the Google Doc isn't fetched yet. Used directly by importDoc below,
+   * and (non-enumerably, see the bottom of this function) by the Inngest import function, which
+   * creates the job synchronously from the HTTP request and runs the analysis itself durably. */
+  async function createImportJob(rawUrl, user) {
     const documentId = extractDocumentId(rawUrl)
     const job = await store.create({ docUrl: canonicalDocUrl(documentId), documentId, createdBy: user })
     logger.info('import', { job: job.id, documentId, user })
+    return job
+  }
+
+  async function importDoc(rawUrl, user) {
+    const job = await createImportJob(rawUrl, user)
     try {
       await runAnalysis(job)
     } catch (err) {
@@ -350,36 +358,59 @@ export function createPipeline(deps) {
     logger.info('sanity published', { job: id, docId, user })
   }
 
-  /** Starts publishing in the background. Returns the job immediately (202). */
+  /**
+   * The status rules for whether a job can be published right now — pulled out so the Inngest
+   * publish function (Batch 2) can apply exactly the same rules before it claims the job, without
+   * duplicating them. Returns a PublisherError to throw, or null if publishing may proceed.
+   */
+  function checkPublishable(job) {
+    if (job.status === 'sanity_published' || (job.sanityDocumentId && job.stages.publish.state === 'done')) {
+      return new PublisherError('This blog is already published in Sanity. Edit it in Sanity Studio.', { code: 'ALREADY_PUBLISHED', status: 409 })
+    }
+    if (job.status === 'invalid') return new PublisherError('Fix the problems listed in the preview, then click Re-validate.', { code: 'INVALID', status: 422 })
+    if (job.status === 'failed' && job.lastError && !job.lastError.recoverable) {
+      return new PublisherError(`This job cannot be retried: ${job.lastError.message}`, { code: 'NOT_RECOVERABLE', status: 409 })
+    }
+    if (!['ready', 'failed'].includes(job.status)) return new PublisherError(`Cannot publish a job in status "${job.status}".`, { code: 'BAD_STATE', status: 409 })
+    return null
+  }
+
+  async function resetStagesForPublish(id, job) {
+    for (const k of Object.keys(job.stages)) if (!(job.sanityDocumentId && k === 'create')) await store.stage(id, k, 'pending')
+  }
+
+  /** Document already exists from an earlier attempt: confirm it, never create it again. */
+  async function confirmAlreadyPublished(id, job) {
+    const published = await deps.sanity.getPublished(job.sanityDocumentId).catch(() => null)
+    if (!published) {
+      await store.update(id, { status: 'failed', lastError: { message: 'The Sanity document is still not readable as published.', code: 'PUBLISH_CHECK', recoverable: true, stage: 'publish' } })
+      return
+    }
+    for (const k of ['fetch', 'extract', 'validate', 'images', 'convert', 'create']) await store.stage(id, k, 'skipped', 'Done by an earlier attempt')
+    await store.stage(id, 'publish', 'done', 'Published in Sanity')
+    await store.update(id, { status: 'sanity_published', publishedAt: job.publishedAt || new Date().toISOString(), lastError: null })
+  }
+
+  /**
+   * Starts publishing in the background. Returns the job immediately (202). Single-process only
+   * (see the `locks` comment above) — this is the local/Render entry point; production
+   * publishing on Vercel goes through the Inngest publish function instead, which applies
+   * checkPublishable() + store.claim() for cross-instance safety.
+   */
   function publish(id, user) {
     const job = store.get(id)
     if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
     if (locks.has(id) || job.status === 'publishing') throw new PublisherError('Publishing is already running for this blog.', { code: 'BUSY', status: 409 })
-    if (job.status === 'sanity_published' || (job.sanityDocumentId && job.stages.publish.state === 'done')) {
-      throw new PublisherError('This blog is already published in Sanity. Edit it in Sanity Studio.', { code: 'ALREADY_PUBLISHED', status: 409 })
-    }
-    if (job.status === 'invalid') throw new PublisherError('Fix the problems listed in the preview, then click Re-validate.', { code: 'INVALID', status: 422 })
-    if (job.status === 'failed' && job.lastError && !job.lastError.recoverable) {
-      throw new PublisherError(`This job cannot be retried: ${job.lastError.message}`, { code: 'NOT_RECOVERABLE', status: 409 })
-    }
-    if (!['ready', 'failed'].includes(job.status)) throw new PublisherError(`Cannot publish a job in status "${job.status}".`, { code: 'BAD_STATE', status: 409 })
+    const problem = checkPublishable(job)
+    if (problem) throw problem
 
     locks.add(id)
-    for (const k of Object.keys(job.stages)) if (!(job.sanityDocumentId && ['create'].includes(k))) store.stage(id, k, 'pending')
+    // Inlined synchronously (not the shared resetStagesForPublish helper, which awaits each
+    // store.stage() call for the async/Neon path): this entry point only ever runs against the
+    // synchronous JSON store, and awaiting here would let store.update() below run out of order.
+    for (const k of Object.keys(job.stages)) if (!(job.sanityDocumentId && k === 'create')) store.stage(id, k, 'pending')
     store.update(id, { status: 'publishing', lastError: null })
-    const run = job.sanityDocumentId
-      ? (async () => {
-          // Document already exists from an earlier attempt: confirm it, never create it again.
-          const published = await deps.sanity.getPublished(job.sanityDocumentId).catch(() => null)
-          if (!published) {
-            await store.update(id, { status: 'failed', lastError: { message: 'The Sanity document is still not readable as published.', code: 'PUBLISH_CHECK', recoverable: true, stage: 'publish' } })
-            return
-          }
-          for (const k of ['fetch', 'extract', 'validate', 'images', 'convert', 'create']) await store.stage(id, k, 'skipped', 'Done by an earlier attempt')
-          await store.stage(id, 'publish', 'done', 'Published in Sanity')
-          await store.update(id, { status: 'sanity_published', publishedAt: job.publishedAt || new Date().toISOString(), lastError: null })
-        })()
-      : runPublish(id, user)
+    const run = job.sanityDocumentId ? confirmAlreadyPublished(id, job) : runPublish(id, user)
     const done = run
       .catch(async (err) => {
         logger.error('publish crashed', { job: id, error: err.message })
@@ -587,5 +618,12 @@ export function createPipeline(deps) {
     }
   }
 
-  return { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost }
+  const api = { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost }
+  // Non-enumerable: available to src/inngest/functions.mjs (which reuses this same business
+  // logic inside durable, cross-instance-safe Inngest functions) without appearing in
+  // Object.keys(pipeline) — the pipeline's public surface, asserted by a test, stays unchanged.
+  for (const [name, fn] of Object.entries({ runAnalysis, runPublish, createImportJob, checkPublishable, resetStagesForPublish, confirmAlreadyPublished })) {
+    Object.defineProperty(api, name, { value: fn, enumerable: false })
+  }
+  return api
 }

@@ -14,6 +14,7 @@ import { createDocsClient } from './google/docsClient.mjs'
 import { createSanityGateway } from './sanity/sanityGateway.mjs'
 import { safeFetchImage } from './images/safeFetch.mjs'
 import { createStore } from './jobs/storeFactory.mjs'
+import { inngest } from './inngest/client.mjs'
 import { importPendingHistory } from './jobs/importHistory.mjs'
 import { createPipeline } from './jobs/pipeline.mjs'
 import { createAuth } from './server/auth.mjs'
@@ -93,7 +94,7 @@ for (const job of await store.list()) {
   }
 }
 
-const server = http.createServer(createApp({ config, auth, pipeline, store, docs, logger }))
+const server = http.createServer(createApp({ config, auth, pipeline, store, docs, logger, inngest }))
 server.headersTimeout = 30000
 server.listen(config.port, config.host, () => {
   console.log(`\n  Rytsense blog publisher → http://${config.host}:${config.port}${config.production ? ' (production)' : ''}\n`)

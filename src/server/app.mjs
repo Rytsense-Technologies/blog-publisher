@@ -13,6 +13,7 @@ import { TOOL_ROOT, missingSettings } from '../config.mjs'
 import { createRateLimiter } from './rateLimit.mjs'
 import { extractDocumentId } from '../google/docUrl.mjs'
 import { PublisherError, redact } from '../util/misc.mjs'
+import { useInngest } from '../inngest/dispatch.mjs'
 
 const PUBLIC_DIR = path.join(TOOL_ROOT, 'public')
 const STATIC = { '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/styles.css': ['styles.css', 'text/css; charset=utf-8'], '/format': ['../DOC-FORMAT.md', 'text/plain; charset=utf-8'] }
@@ -108,7 +109,7 @@ export function summarize(job) {
   }
 }
 
-export function createApp({ config, auth, pipeline, store, docs, logger }) {
+export function createApp({ config, auth, pipeline, store, docs, logger, inngest }) {
   const limits = {
     login: createRateLimiter({ limit: 10, windowMs: 15 * 60000 }),
     // Per account name, independent of the (forgeable) forwarded address.
@@ -195,6 +196,15 @@ export function createApp({ config, auth, pipeline, store, docs, logger }) {
       if (url.pathname === '/api/blog/import' && req.method === 'POST') {
         limit('import', user)
         const { url: docUrl } = await readJson(req)
+        if (useInngest()) {
+          // Record the job synchronously (so the dashboard has an id to poll right away), then
+          // run fetch/extract/validate durably in the background — a Vercel function can't keep
+          // running once this response is sent, so that work can't happen inline here.
+          const job = await pipeline.createImportJob(docUrl, user)
+          await inngest.send({ name: 'blog/import.requested', data: { jobId: job.id, user } })
+          logger.info('import requested (inngest)', { job: job.id, user })
+          return send(res, 202, job)
+        }
         const job = await pipeline.importDoc(docUrl, user)
         return send(res, 201, job)
       }
@@ -225,6 +235,16 @@ export function createApp({ config, auth, pipeline, store, docs, logger }) {
         if (action === 'status' && req.method === 'GET') return send(res, 200, { ...summarize(job), stages: job.stages, lastError: job.lastError || null })
         if (action === 'publish' && req.method === 'POST') {
           limit('publish', user)
+          if (useInngest()) {
+            // Same validation publish() would do locally, as an early check — the Inngest
+            // function re-checks and claims the job atomically before doing anything, which is
+            // the actual cross-instance-safe guarantee.
+            const problem = pipeline.checkPublishable(job)
+            if (problem) throw problem
+            await inngest.send({ name: 'blog/publish.requested', data: { jobId: id, user } })
+            logger.info('publish requested (inngest)', { job: id, user })
+            return send(res, 202, summarize(job))
+          }
           const { job: started } = pipeline.publish(id, user)
           logger.info('publish requested', { job: id, user })
           return send(res, 202, summarize(started))
