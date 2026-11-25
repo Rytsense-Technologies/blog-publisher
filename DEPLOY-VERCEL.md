@@ -59,6 +59,23 @@ database that already has some of these tables.) Use the Neon **pooled** connect
    another project — no Root Directory override needed).
 3. **Framework Preset**: Other (no build step; `api/` functions + static `public/`).
 4. Leave Build Command / Output Directory at their defaults (nothing to build).
+5. **Node.js runtime version** — check this explicitly; it's the one setting here that can be
+   silently wrong without erroring at deploy time:
+   - This project's `package.json` declares `"engines": { "node": ">=20 <25" }` — any runtime
+     Vercel offers in that range is fine. **Do not** widen, narrow or otherwise edit that
+     `engines` field to work around a Vercel setting; fix the Vercel setting instead.
+   - Verify what Vercel will actually use: Project → **Settings → General → Node.js Version**.
+     Vercel lists the specific major versions it currently supports there — confirm the selected
+     one falls inside `>=20 <25` (at the time of writing Vercel offers 18.x/20.x/22.x; it does
+     not yet offer 24.x as a selectable project-level version, so **20.x or 22.x** is the
+     practical choice here even though the `engines` range technically permits up to <25).
+   - If the dropdown's only available options are all outside `>=20 <25` (e.g. Vercel has
+     deprecated 20.x without yet offering a compatible newer one), that's a real incompatibility
+     to resolve — either accept a slightly newer compatible runtime by *widening* `engines` in a
+     deliberate, reviewed change (not a silent workaround), or wait for Vercel to add a
+     compatible version. Don't pick an out-of-range version and ignore the mismatch.
+   - Changing this setting redeploys the project; there's nothing in the app code that depends on
+     a specific Node version beyond what `engines` already states.
 
 ## 4. Environment variables
 
@@ -98,14 +115,27 @@ Optional:
 
 1. Deploy (push to the connected branch, or `vercel --prod` once you've reviewed everything —
    not something to run without your own explicit go-ahead).
-2. `https://<your-vercel-domain>/healthz` → `{"status":"ok"}`.
-3. Vercel project → **Functions** tab → confirm `api/index` and `api/inngest` both deployed
+2. Vercel project → **Functions** tab → confirm `api/index` and `api/inngest` both deployed
    without a cold-start error in their logs (a misconfiguration shows up immediately there, per
    the "refuses to initialize" behavior above).
-4. Go back to the Inngest dashboard (step 2.4) and confirm it synced the two functions.
-5. Sign in, **Import** (preview only) a test Google Doc, confirm it reaches `ready`/`invalid`
-   within a few seconds (via the Inngest function). Only use **Publish** once you're ready to
-   write to the production Sanity dataset.
+
+Then work through this checklist (`<domain>` = the Vercel-assigned `*.vercel.app` URL for this
+deployment, or the custom domain once step 7 is done):
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | `GET <domain>/` | The dashboard's `index.html` loads |
+| 2 | `GET <domain>/app.js` | Loads with `content-type: text/javascript` |
+| 3 | `GET <domain>/styles.css` | Loads with `content-type: text/css` |
+| 4 | Response headers on #1–#3 | `content-security-policy`, `x-frame-options: DENY`, `strict-transport-security`, `x-content-type-options: nosniff`, `referrer-policy: no-referrer` all present — these three paths are served by Vercel's static hosting directly (not through `api/index.mjs`), so they only get these headers because of `vercel.json`'s `headers` block; check with `curl -sI <domain>/` (and `/app.js`, `/styles.css`) rather than assuming the JSON config was accepted as written |
+| 5 | `GET <domain>/healthz` | `200 {"status":"ok"}` |
+| 6 | `GET <domain>/api/session` | `200`, `{"user":null,"authConfigured":true,...}` (not signed in yet, but auth is configured) |
+| 7 | `GET <domain>/format` | The Doc-format guide loads as plain text — this is the one route whose correctness depends on `vercel.json`'s `functions.*.includeFiles` glob actually bundling `DOC-FORMAT.md` into the function; a 500 here specifically (while `/healthz` and `/api/session` work) means that glob didn't do what it was supposed to — see `vercel.json` |
+| 8 | `/api/inngest` signature verification | `curl -s -o /dev/null -w '%{http_code}' -X POST <domain>/api/inngest` with no signature header should return **401**, not 200 — if the Inngest dashboard (step 2.4) already shows this app's functions synced, that confirms signed requests work; the 401 on an *unsigned* request confirms `INNGEST_SIGNING_KEY` is actually being enforced, not silently skipped |
+| 9 | A safe end-to-end check that writes nothing public | Sign in, **Import** (preview only) a real Google Doc, confirm it reaches `ready`/`invalid` within a few seconds (proves the Inngest import function actually ran). **Do not click Publish** for this check — that writes a real, published post to the production Sanity dataset immediately visible once the website rebuilds. If you need to confirm Publish itself works end-to-end, do it once, deliberately, with a post you intend to keep (or are prepared to delete via the dashboard's Delete action afterward) — never as a routine deploy-verification step |
+
+Go back to the Inngest dashboard (step 2.4) and confirm it shows both functions
+(`blog-import-analyze`, `blog-publish`) as synced before relying on check #9.
 
 ## 6. Team accounts
 
@@ -134,18 +164,92 @@ Example: `publisher.rytsensetech.com`.
 No publisher setting changes needed for a custom domain — the session cookie and CSRF origin
 check both already work on whatever host the request actually arrives on.
 
-## 8. Move existing history onto Neon (one time, idempotent)
+## 8. Move existing history onto Neon (one time)
 
-If there's a `jobs.json` history file from a prior local/Render run you want to carry over:
+If there's a `jobs.json` history file from a prior local/Render run you want to carry over,
+**first locate and verify it's actually the file you mean to import** — check the modification
+date and, if in doubt, inspect it (`node -e "console.log(Object.keys(JSON.parse(require('fs').readFileSync(process.argv[1])).jobs).length)" /path/to/jobs.json` prints the job count without dumping its content) before pointing a real database at it. Then:
 
 ```bash
-DATABASE_URL=<neon pooled connection string> node scripts/migrate-history.mjs /path/to/jobs.json
+DATABASE_URL=<neon pooled connection string> npm run migrate-history -- /path/to/jobs.json
 ```
 
-- Safe to run more than once with the same file — it checks the file's checksum against
-  `publisher_migrations` and does nothing the second time.
-- Never overwrites a job already in Neon, and never resurrects one already recorded as removed.
-- Only prints counts and the checksum — never job content.
+**What "safe to run more than once" actually means — read this before relying on it:**
+- It is **idempotent and resumable**, not an all-or-nothing transaction. Each job is inserted
+  with its own independent statement, not one big transaction wrapping the whole file.
+- If the process is interrupted partway through (network drop, killed process, etc.), whatever
+  jobs had already been inserted **stay inserted** — nothing is rolled back.
+- Re-running the exact same command afterward is still safe: every job id is checked against
+  what's already in Neon before being inserted, so the jobs from the interrupted run are
+  recognized as already-present and skipped; only the remaining ones are added. The final
+  `publisher_migrations` audit row (checksum + counts) is only written once the whole file has
+  been processed, so a run that never completed won't yet show as "already imported" — running
+  it again is exactly the right thing to do, not a risk of duplication.
+- It never overwrites a job already in Neon, and never resurrects one already recorded as
+  removed — in either direction (first run or a resumed one).
+- It only prints counts and the checksum — never job content.
+
+## 9. Deployment rollback
+
+Rolling back the **app deployment** and rolling back a **database schema change** are different
+operations — Vercel's rollback only ever affects which code is serving requests, never the Neon
+database's contents or schema.
+
+**Rolling back the app:**
+1. Vercel project → **Deployments** tab. Each past deployment is listed with its commit and
+   status; the one currently serving production traffic is marked **Current**.
+2. Find the last deployment you know was healthy (confirmed via the checklist in step 5 above,
+   or simply the one before the change that caused a problem).
+3. Open its "..." menu → **Promote to Production** (older Vercel UIs call this "Redeploy" or
+   "Rollback" — the action is the same: it serves that exact previous build again, immediately,
+   without rebuilding).
+4. Re-run the step 5 checklist against production to confirm the rollback actually took effect
+   (`/healthz`, `/api/session`, and ideally the full checklist — a rollback is itself a deploy
+   and deserves the same verification).
+
+**Why a database/schema rollback needs separate planning:** promoting an older deployment does
+**not** undo anything in Neon. If the problem that triggered the rollback involved a schema
+change (a new column, a new table) or data written by the new code in a shape the old code
+doesn't expect, rolling back the app alone can leave the *old* code running against a database
+shape it wasn't built for. Before rolling back for a database-related issue:
+- Check whether the old code can tolerate the current schema as-is (every table/column this
+  project has added so far is purely additive — `CREATE TABLE IF NOT EXISTS` /
+  new nullable columns — so simply rolling back the app is safe for everything in
+  `src/db/schema.sql` as of this migration).
+- If a future change ever *removes or renames* a column/table the old code reads, a schema
+  rollback (a separate, manually-written migration) would need to run *before* promoting the
+  old deployment, not after — otherwise the old code starts erroring against a schema that no
+  longer has what it expects.
+- `scripts/migrate-history.mjs`'s own idempotency (see step 8) means re-running it is never the
+  wrong move if you're unsure whether a given import landed — but it only ever adds rows, so it
+  cannot "roll back" a schema change either.
+
+## Running the integration tests (optional, real-database)
+
+`__tests__/neonIntegration.test.mjs` runs the same operations (`create`/`get`/`update`/`claim`,
+including genuinely concurrent claims, `remove` + its audit record, `importHistory`, and the
+rate limiter) against a **real** Postgres database instead of the fake used by the rest of the
+test suite (`npm test`). It is skipped automatically unless configured, and refuses to run
+against anything that doesn't look like a disposable test database:
+
+```bash
+TEST_DATABASE_URL=<a separate, disposable Neon database or branch — never DATABASE_URL> npm run test:integration
+```
+
+- `TEST_DATABASE_URL`'s database name must contain `test` (e.g. `blog_publisher_test`), or the
+  suite refuses to run. Override only if you're certain, with `TEST_DATABASE_ALLOW_UNSAFE=true`.
+- It refuses outright — before touching anything — if `TEST_DATABASE_URL` is identical to
+  `DATABASE_URL`.
+- It applies `src/db/schema.sql` to the test database itself (safe to re-run; every statement is
+  `CREATE ... IF NOT EXISTS`), then creates and cleans up its own rows by exact id/key — it never
+  runs a blanket `DELETE` against any table. Cleanup runs even if a test fails.
+- One test deliberately documents, rather than hides, a known limitation:
+  `scripts/migrate-history.mjs`'s underlying `importHistory()` is safe for the sequential,
+  one-shot way it's actually used (re-running it is idempotent — see step 8), but is **not**
+  guaranteed race-free if called concurrently for the same brand-new job id (its insert has no
+  `ON CONFLICT` clause, unlike `store.create()`). This is intentional — it is not a workaround —
+  and is called out explicitly in that test's own comments.
+- Never point `TEST_DATABASE_URL` at the Neon project backing this project's real deployment.
 
 ## Credentials to rotate before going live
 
