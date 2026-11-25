@@ -13,7 +13,7 @@ import { createLogger } from './util/log.mjs'
 import { createDocsClient } from './google/docsClient.mjs'
 import { createSanityGateway } from './sanity/sanityGateway.mjs'
 import { safeFetchImage } from './images/safeFetch.mjs'
-import { createJobStore } from './jobs/store.mjs'
+import { createStore } from './jobs/storeFactory.mjs'
 import { importPendingHistory } from './jobs/importHistory.mjs'
 import { createPipeline } from './jobs/pipeline.mjs'
 import { createAuth } from './server/auth.mjs'
@@ -61,7 +61,7 @@ const sanity = new Proxy(
 )
 
 const fetchImage = (url) => safeFetchImage(url, config.images)
-const store = createJobStore(config.dataDir)
+const store = createStore(config)
 
 // One-time migration: history files dropped into <dataDir>/import/ are merged (never overwriting).
 await importPendingHistory(store, config.dataDir, logger)
@@ -84,9 +84,9 @@ const auth = createAuth(config)
 
 // Jobs interrupted by a restart or deploy: anything still running is marked failed. Retry is safe:
 // a job that already created its document only re-confirms it in Sanity.
-for (const job of store.list()) {
+for (const job of await store.list()) {
   if (job.status === 'publishing' || job.status === 'importing') {
-    store.update(job.id, {
+    await store.update(job.id, {
       status: 'failed',
       lastError: { message: 'The publisher restarted while this job was running. Retry is safe.', code: 'RESTARTED', recoverable: true, stage: 'unknown' },
     })

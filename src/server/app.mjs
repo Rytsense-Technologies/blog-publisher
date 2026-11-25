@@ -204,13 +204,13 @@ export function createApp({ config, auth, pipeline, store, docs, logger }) {
         return send(res, 200, await pipeline.revalidate(String(id || '')))
       }
       if (url.pathname === '/api/blog/history' && req.method === 'GET') {
-        return send(res, 200, { jobs: store.list().slice(0, 200).map(summarize) })
+        return send(res, 200, { jobs: (await store.list()).slice(0, 200).map(summarize) })
       }
 
       const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete)$/)
       if (m) {
         const [, id, action] = m
-        const job = store.get(id)
+        const job = await store.get(id)
         if (!job) throw new PublisherError('Job not found.', { status: 404 })
         if (action === 'preview' && req.method === 'GET') {
           return send(res, 200, {

@@ -143,7 +143,14 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
 
 export function createPipeline(deps) {
   const { store, logger, config } = deps
+  // Guards pipeline.publish() itself (see below) — a synchronous, single-process lock, kept
+  // exactly as before. It only ever runs against the local JSON store (production publishing on
+  // Vercel goes through the Inngest function instead, which uses store.claim() for cross-instance
+  // safety). Transient states the other flows below claim into — not 'publishing' itself, which
+  // this Set already covers for callers in the same process.
   const locks = new Set()
+  const BUSY_STATUSES = ['importing', 'publishing', 'revalidating', 'reupdate_fetching', 'reupdate_applying', 'deleting']
+  const busy = () => new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
 
   async function fetchDoc(documentId) {
     return deps.docs.getDocument(documentId)
@@ -151,26 +158,26 @@ export function createPipeline(deps) {
 
   /** Runs fetch → extract → validate and stores the preview on the job. */
   async function runAnalysis(job) {
-    store.stage(job.id, 'fetch', 'running')
+    await store.stage(job.id, 'fetch', 'running')
     let docJson
     try {
       docJson = await fetchDoc(job.documentId)
     } catch (err) {
-      store.stage(job.id, 'fetch', 'failed', err.message)
+      await store.stage(job.id, 'fetch', 'failed', err.message)
       throw err
     }
-    store.stage(job.id, 'fetch', 'done', docJson.title || '')
-    store.stage(job.id, 'extract', 'running')
-    store.stage(job.id, 'validate', 'running')
+    await store.stage(job.id, 'fetch', 'done', docJson.title || '')
+    await store.stage(job.id, 'extract', 'running')
+    await store.stage(job.id, 'validate', 'running')
     let a
     try {
       a = await analyzeDocument(docJson, deps)
     } catch (err) {
-      store.stage(job.id, 'extract', 'failed', err.message)
-      store.stage(job.id, 'validate', 'pending')
+      await store.stage(job.id, 'extract', 'failed', err.message)
+      await store.stage(job.id, 'validate', 'pending')
       throw err
     }
-    store.stage(job.id, 'extract', 'done', `${a.parts.body.length} blocks, ${a.parts.faqs.length} FAQs`)
+    await store.stage(job.id, 'extract', 'done', `${a.parts.body.length} blocks, ${a.parts.faqs.length} FAQs`)
 
     if (a.conflicts.length) {
       a.errors.unshift(
@@ -181,8 +188,8 @@ export function createPipeline(deps) {
     if (a.blogUrl && !a.conflicts.length) {
       if (await checkExistingPage(a.blogUrl, { fetchImpl: deps.fetchImpl })) a.errors.unshift(`${a.blogUrl} already exists on the website. Choose another slug.`)
     }
-    store.stage(job.id, 'validate', a.errors.length ? 'failed' : 'done', a.errors.length ? `${a.errors.length} problem(s)` : `${a.warnings.length} warning(s)`)
-    store.update(job.id, {
+    await store.stage(job.id, 'validate', a.errors.length ? 'failed' : 'done', a.errors.length ? `${a.errors.length} problem(s)` : `${a.warnings.length} warning(s)`)
+    await store.update(job.id, {
       revisionId: docJson.revisionId || null,
       documentTitle: docJson.title || '',
       title: a.fields.title,
@@ -199,37 +206,44 @@ export function createPipeline(deps) {
 
   async function importDoc(rawUrl, user) {
     const documentId = extractDocumentId(rawUrl)
-    const job = store.create({ docUrl: canonicalDocUrl(documentId), documentId, createdBy: user })
+    const job = await store.create({ docUrl: canonicalDocUrl(documentId), documentId, createdBy: user })
     logger.info('import', { job: job.id, documentId, user })
     try {
       await runAnalysis(job)
     } catch (err) {
-      store.update(job.id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+      await store.update(job.id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
     }
     return store.get(job.id)
   }
 
-  /** Re-reads the Google Doc and refreshes the preview (after the writer fixed something). */
+  /**
+   * Re-reads the Google Doc and refreshes the preview (after the writer fixed something).
+   * Claims the job atomically (store.claim) so a concurrent revalidate/reupdate/delete on the
+   * same id is refused instead of racing — works across serverless instances, not just within
+   * one process.
+   */
   async function revalidate(id) {
-    const job = store.get(id)
+    const job = await store.get(id)
     if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
     if (job.sanityDocumentId) throw new PublisherError('This post is already in Sanity; edit it in the Studio instead.', { code: 'ALREADY_PUBLISHED', status: 409 })
-    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
-    for (const k of Object.keys(job.stages)) store.stage(id, k, 'pending')
+    if (BUSY_STATUSES.includes(job.status)) throw busy()
+    const claimed = await store.claim(id, [job.status], { status: 'revalidating' })
+    if (!claimed) throw busy()
+    for (const k of Object.keys(claimed.stages)) await store.stage(id, k, 'pending')
     try {
-      await runAnalysis(job)
-      store.update(id, { lastError: null })
+      await runAnalysis(claimed)
+      await store.update(id, { lastError: null })
     } catch (err) {
-      store.update(id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+      await store.update(id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
     }
     return store.get(id)
   }
 
   async function runPublish(id, user) {
-    let job = store.get(id)
-    const fail = (stage, err) => {
-      store.stage(id, stage, 'failed', err.message)
-      store.update(id, {
+    let job = await store.get(id)
+    const fail = async (stage, err) => {
+      await store.stage(id, stage, 'failed', err.message)
+      await store.update(id, {
         status: 'failed',
         lastError: { message: err.message, code: err.code || 'ERROR', recoverable: err.code !== 'DUPLICATE', stage },
       })
@@ -237,7 +251,7 @@ export function createPipeline(deps) {
     }
 
     // 1. Fresh copy of the document; it must be the version that was previewed.
-    store.stage(id, 'fetch', 'running')
+    await store.stage(id, 'fetch', 'running')
     let docJson
     try {
       docJson = await fetchDoc(job.documentId)
@@ -247,18 +261,18 @@ export function createPipeline(deps) {
     if (job.revisionId && docJson.revisionId && docJson.revisionId !== job.revisionId) {
       return fail('fetch', new PublisherError('The Google Doc was edited after the preview. Click "Re-validate" to refresh the preview, check it, then publish.', { code: 'DOC_CHANGED' }))
     }
-    store.stage(id, 'fetch', 'done')
+    await store.stage(id, 'fetch', 'done')
 
     // 2–3. Extract + validate again (images are fully processed in step 4).
-    store.stage(id, 'extract', 'running')
+    await store.stage(id, 'extract', 'running')
     let a
     try {
       a = await analyzeDocument(docJson, deps, { probe: false })
     } catch (err) {
       return fail('extract', err)
     }
-    store.stage(id, 'extract', 'done')
-    store.stage(id, 'validate', 'running')
+    await store.stage(id, 'extract', 'done')
+    await store.stage(id, 'validate', 'running')
     const docId = postDocumentId(a.fields.region, a.fields.slug)
     let adopt = null
     if (a.conflicts.length) {
@@ -269,14 +283,14 @@ export function createPipeline(deps) {
       else a.errors.unshift(`A post already uses ${a.blogUrl} in Sanity (${a.conflicts.map((c) => c._id).join(', ')}). Nothing was overwritten.`)
     }
     if (a.errors.length) {
-      store.update(id, { errors: a.errors, warnings: a.warnings })
+      await store.update(id, { errors: a.errors, warnings: a.warnings })
       return fail('validate', new PublisherError(a.errors[0], { code: a.conflicts.length ? 'DUPLICATE' : 'INVALID' }))
     }
-    store.stage(id, 'validate', 'done')
+    await store.stage(id, 'validate', 'done')
 
     if (!adopt) {
       // 4. Images
-      store.stage(id, 'images', 'running')
+      await store.stage(id, 'images', 'running')
       const imgs = await processImages(a.imageItems, {
         fetchImage: deps.fetchImage,
         uploadImage: (buf, o) => deps.sanity.uploadImage(buf, o),
@@ -284,45 +298,45 @@ export function createPipeline(deps) {
         onProgress: (m) => store.stage(id, 'images', 'running', m),
       })
       if (imgs.errors.length) return fail('images', new PublisherError(imgs.errors.join(' · '), { code: 'IMAGE_FAILED', recoverable: true }))
-      store.stage(id, 'images', 'done', `${a.imageItems.length} image(s)`)
+      await store.stage(id, 'images', 'done', `${a.imageItems.length} image(s)`)
 
       // 5. Portable Text
-      store.stage(id, 'convert', 'running')
+      await store.stage(id, 'convert', 'running')
       const pt = toPortableText(a.parts, { linkMap: a.linkMap, images: imgs.bodyImages })
       if (pt.errors.length) return fail('convert', new PublisherError(pt.errors.join(' · '), { code: 'CONVERT_FAILED' }))
-      store.stage(id, 'convert', 'done', `${pt.body.length} blocks`)
+      await store.stage(id, 'convert', 'done', `${pt.body.length} blocks`)
 
       // 6. Create (published ID → published document)
-      store.stage(id, 'create', 'running')
+      await store.stage(id, 'create', 'running')
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
-      store.update(id, { createAttemptAt: new Date().toISOString() })
+      await store.update(id, { createAttemptAt: new Date().toISOString() })
       try {
         await deps.sanity.createPost(doc)
       } catch (err) {
         return fail('create', err)
       }
-      store.stage(id, 'create', 'done', doc._id)
+      await store.stage(id, 'create', 'done', doc._id)
     } else {
-      for (const k of ['images', 'convert']) store.stage(id, k, 'skipped', 'Already done by an earlier attempt')
-      store.stage(id, 'create', 'done', `${docId} (recovered from an earlier attempt)`)
+      for (const k of ['images', 'convert']) await store.stage(id, k, 'skipped', 'Already done by an earlier attempt')
+      await store.stage(id, 'create', 'done', `${docId} (recovered from an earlier attempt)`)
     }
 
     // 7. Confirm it is visible to the published perspective (what the website build reads).
-    store.stage(id, 'publish', 'running')
+    await store.stage(id, 'publish', 'running')
     let published = null
     try {
       published = await deps.sanity.getPublished(docId)
     } catch (err) {
       // The document exists; only the read-back failed. Record the ID so a retry never re-creates it.
-      store.update(id, { sanityDocumentId: docId })
+      await store.update(id, { sanityDocumentId: docId })
       return fail('publish', err)
     }
     if (!published) {
-      store.update(id, { sanityDocumentId: docId })
+      await store.update(id, { sanityDocumentId: docId })
       return fail('publish', new PublisherError('Sanity accepted the document but it is not readable as published yet. Retry in a minute.', { code: 'PUBLISH_CHECK', recoverable: true }))
     }
-    store.stage(id, 'publish', 'done', 'Published in Sanity')
-    job = store.update(id, {
+    await store.stage(id, 'publish', 'done', 'Published in Sanity')
+    job = await store.update(id, {
       sanityDocumentId: docId,
       title: a.fields.title,
       slug: a.fields.slug,
@@ -358,18 +372,18 @@ export function createPipeline(deps) {
           // Document already exists from an earlier attempt: confirm it, never create it again.
           const published = await deps.sanity.getPublished(job.sanityDocumentId).catch(() => null)
           if (!published) {
-            store.update(id, { status: 'failed', lastError: { message: 'The Sanity document is still not readable as published.', code: 'PUBLISH_CHECK', recoverable: true, stage: 'publish' } })
+            await store.update(id, { status: 'failed', lastError: { message: 'The Sanity document is still not readable as published.', code: 'PUBLISH_CHECK', recoverable: true, stage: 'publish' } })
             return
           }
-          for (const k of ['fetch', 'extract', 'validate', 'images', 'convert', 'create']) store.stage(id, k, 'skipped', 'Done by an earlier attempt')
-          store.stage(id, 'publish', 'done', 'Published in Sanity')
-          store.update(id, { status: 'sanity_published', publishedAt: job.publishedAt || new Date().toISOString(), lastError: null })
+          for (const k of ['fetch', 'extract', 'validate', 'images', 'convert', 'create']) await store.stage(id, k, 'skipped', 'Done by an earlier attempt')
+          await store.stage(id, 'publish', 'done', 'Published in Sanity')
+          await store.update(id, { status: 'sanity_published', publishedAt: job.publishedAt || new Date().toISOString(), lastError: null })
         })()
       : runPublish(id, user)
     const done = run
-      .catch((err) => {
+      .catch(async (err) => {
         logger.error('publish crashed', { job: id, error: err.message })
-        store.update(id, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
+        await store.update(id, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
       })
       .finally(() => locks.delete(id))
     return { job: store.get(id), done }
@@ -382,11 +396,18 @@ export function createPipeline(deps) {
    * document plus a preview, for review. Writes nothing to Sanity.
    */
   async function fetchForReupdate(id, user) {
-    const job = store.get(id)
+    const job = await store.get(id)
     if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
     if (!job.sanityDocumentId) throw new PublisherError('This blog has not been published yet; use Import/Publish instead.', { code: 'NOT_PUBLISHED', status: 409 })
-    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
-    locks.add(id)
+    if (BUSY_STATUSES.includes(job.status)) throw busy()
+    // Snapshot the status as a primitive before claiming: store.get()/claim() may hand back the
+    // same live object the store holds internally (true for the JSON store), so claim()'s own
+    // mutation would otherwise silently change `job.status` out from under us too.
+    const priorStatus = job.status
+    const priorUpdatedAt = job.updatedAt
+    const claimed = await store.claim(id, [priorStatus], { status: 'reupdate_fetching' })
+    if (!claimed) throw busy()
+    let restored = false
     try {
       const existing = await deps.sanity.getFullPost(job.sanityDocumentId)
       if (!existing) throw new PublisherError('The Sanity document could not be found. It may have been deleted.', { code: 'NOT_FOUND', status: 404 })
@@ -402,7 +423,9 @@ export function createPipeline(deps) {
         errors.unshift(`The Doc's Region ("${a.fields.region}") no longer matches the published region ("${job.region}"). Re-update never changes the region.`)
       }
       const diff = diffPost(existing, a)
-      return store.update(id, {
+      restored = true
+      return await store.update(id, {
+        status: priorStatus,
         pendingUpdate: {
           fetchedAt: new Date().toISOString(),
           fetchedBy: user,
@@ -414,7 +437,9 @@ export function createPipeline(deps) {
         },
       })
     } finally {
-      locks.delete(id)
+      // Nothing of substance happened — restore the exact pre-claim snapshot (status AND its
+      // timestamp), so a failed fetch leaves the entry byte-for-byte as it was.
+      if (!restored) await store.update(id, { status: priorStatus, updatedAt: priorUpdatedAt })
     }
   }
 
@@ -427,15 +452,20 @@ export function createPipeline(deps) {
    * the fetch, or if the slug/region drifted.
    */
   async function applyReupdate(id, user) {
-    const job = store.get(id)
+    const job = await store.get(id)
     if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
     if (!job.sanityDocumentId) throw new PublisherError('This blog has not been published yet.', { code: 'NOT_PUBLISHED', status: 409 })
     if (!job.pendingUpdate) throw new PublisherError('Fetch the latest content first.', { code: 'NO_PENDING_UPDATE', status: 409 })
     if (job.pendingUpdate.errors?.length) throw new PublisherError('Fix the problems shown in the preview, then fetch the latest content again.', { code: 'INVALID', status: 422 })
-    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
-    locks.add(id)
-    const recordFailure = (message, code) => {
-      store.update(id, { updateHistory: [...(store.get(id).updateHistory || []), { at: new Date().toISOString(), by: user, status: 'failed', error: message }] })
+    if (BUSY_STATUSES.includes(job.status)) throw busy()
+    const priorStatus = job.status // snapshot before claim() mutates the (possibly shared) job object
+    const claimed = await store.claim(id, [priorStatus], { status: 'reupdate_applying' })
+    if (!claimed) throw busy()
+    // Throws synchronously so a bare `fail(...)` statement aborts the calling line immediately
+    // (no `await`/`return` needed at each call site, matching the checks below). The actual DB
+    // write (status restore + a failed updateHistory entry) happens once, in the outer catch —
+    // for both this helper's throws and any other unexpected error.
+    const fail = (message, code) => {
       throw new PublisherError(message, { code: code || 'ERROR', recoverable: true })
     }
     try {
@@ -444,29 +474,29 @@ export function createPipeline(deps) {
       try {
         docJson = await fetchDoc(job.documentId)
       } catch (err) {
-        recordFailure(err.message, err.code)
+        fail(err.message, err.code)
       }
       if (pending.revisionId && docJson.revisionId && docJson.revisionId !== pending.revisionId) {
-        recordFailure('The Google Doc was edited after you fetched it. Fetch the latest content again before applying the update.', 'DOC_CHANGED')
+        fail('The Google Doc was edited after you fetched it. Fetch the latest content again before applying the update.', 'DOC_CHANGED')
       }
       let a
       try {
         a = await analyzeDocument(docJson, deps, { probe: false })
       } catch (err) {
-        recordFailure(err.message, err.code)
+        fail(err.message, err.code)
       }
-      if (a.fields.slug !== job.slug) recordFailure(`The Doc's Slug no longer matches the published slug ("${job.slug}"). Re-update does not change the slug.`, 'SLUG_CHANGED')
-      if (a.fields.region !== job.region) recordFailure(`The Doc's Region no longer matches the published region ("${job.region}"). Re-update does not change the region.`, 'REGION_CHANGED')
-      if (a.errors.length) recordFailure(a.errors[0], 'INVALID')
+      if (a.fields.slug !== job.slug) fail(`The Doc's Slug no longer matches the published slug ("${job.slug}"). Re-update does not change the slug.`, 'SLUG_CHANGED')
+      if (a.fields.region !== job.region) fail(`The Doc's Region no longer matches the published region ("${job.region}"). Re-update does not change the region.`, 'REGION_CHANGED')
+      if (a.errors.length) fail(a.errors[0], 'INVALID')
 
       const existing = await deps.sanity.getFullPost(job.sanityDocumentId)
-      if (!existing) recordFailure('The Sanity document no longer exists. It may have been deleted.', 'NOT_FOUND')
+      if (!existing) fail('The Sanity document no longer exists. It may have been deleted.', 'NOT_FOUND')
 
       const imgs = await processImages(a.imageItems, { fetchImage: deps.fetchImage, uploadImage: (buf, o) => deps.sanity.uploadImage(buf, o), format: deps.format })
-      if (imgs.errors.length) recordFailure(imgs.errors.join(' · '), 'IMAGE_FAILED')
+      if (imgs.errors.length) fail(imgs.errors.join(' · '), 'IMAGE_FAILED')
 
       const pt = toPortableText(a.parts, { linkMap: a.linkMap, images: imgs.bodyImages })
-      if (pt.errors.length) recordFailure(pt.errors.join(' · '), 'CONVERT_FAILED')
+      if (pt.errors.length) fail(pt.errors.join(' · '), 'CONVERT_FAILED')
 
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
 
@@ -476,21 +506,26 @@ export function createPipeline(deps) {
       try {
         await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
       } catch (err) {
-        recordFailure(err.message, err.code)
+        fail(err.message, err.code)
       }
 
-      const updated = store.update(id, {
+      const updated = await store.update(id, {
+        status: priorStatus,
         title: a.fields.title,
         blogUrl: a.blogUrl,
         pendingUpdate: null,
         lastUpdatedAt: new Date().toISOString(),
         lastUpdatedBy: user,
-        updateHistory: [...(store.get(id).updateHistory || []), { at: new Date().toISOString(), by: user, status: 'applied' }],
+        updateHistory: [...(job.updateHistory || []), { at: new Date().toISOString(), by: user, status: 'applied' }],
       })
       logger.info('blog re-updated', { job: id, docId: job.sanityDocumentId, user })
       return updated
-    } finally {
-      locks.delete(id)
+    } catch (err) {
+      await store.update(id, {
+        status: priorStatus,
+        updateHistory: [...(job.updateHistory || []), { at: new Date().toISOString(), by: user, status: 'failed', error: err.message }],
+      })
+      throw err
     }
   }
 
@@ -510,18 +545,21 @@ export function createPipeline(deps) {
    * Never deletes the original Google Doc, another history entry or another Sanity document.
    */
   async function deletePost(id, user) {
-    const job = store.get(id)
+    const job = await store.get(id)
     if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
-    if (locks.has(id) || ['publishing', 'importing'].includes(job.status)) {
+    if (BUSY_STATUSES.includes(job.status)) {
       throw new PublisherError('This blog is still being processed. Wait for it to finish, then delete it.', { code: 'BUSY', status: 409 })
     }
     if (!job.sanityDocumentId) {
       // Case A — history only.
-      store.remove(id, { removedBy: user, reason: 'history-entry-deleted' })
+      await store.remove(id, { removedBy: user, reason: 'history-entry-deleted' })
       logger.info('history entry deleted', { job: id, status: job.status, documentId: job.documentId, user })
       return { id, removed: true }
     }
-    locks.add(id)
+    const priorStatus = job.status // snapshot before claim() mutates the (possibly shared) job object
+    const priorUpdatedAt = job.updatedAt
+    const claimed = await store.claim(id, [priorStatus], { status: 'deleting' })
+    if (!claimed) throw busy()
     try {
       const docId = job.sanityDocumentId
       const existing = await deps.sanity.getFullPost(docId)
@@ -530,7 +568,7 @@ export function createPipeline(deps) {
         throw new PublisherError('The Sanity document no longer matches this history entry (its slug or region changed). Refusing to delete for safety — check it manually in Sanity Studio.', { code: 'IDENTITY_MISMATCH', status: 409 })
       }
       await deps.sanity.deletePost(docId)
-      const updated = store.update(id, {
+      const updated = await store.update(id, {
         status: 'deleted',
         sanityDocumentId: null,
         pendingUpdate: null,
@@ -541,8 +579,11 @@ export function createPipeline(deps) {
       })
       logger.info('blog deleted', { job: id, docId, user })
       return updated
-    } finally {
-      locks.delete(id)
+    } catch (err) {
+      // The delete didn't go through — restore the exact pre-claim snapshot so the entry stays
+      // byte-for-byte as it was, not just logically unchanged.
+      await store.update(id, { status: priorStatus, updatedAt: priorUpdatedAt })
+      throw err
     }
   }
 

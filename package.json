@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "hash-password": "node scripts/hash-password.mjs",
+    "migrate-history": "node scripts/migrate-history.mjs",
     "test": "vitest run"
   },
   "dependencies": {

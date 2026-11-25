@@ -18,7 +18,7 @@ export const STAGES = [
 ]
 
 // Same shape the API routes accept (/api/blog/<id>/...).
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export function emptyStages() {
   return Object.fromEntries(STAGES.map(([key, label]) => [key, { label, state: 'pending', message: '', at: null }]))
@@ -57,10 +57,14 @@ export function createJobStore(dataDir) {
     get(id) {
       return data.jobs[id] || null
     },
+    // `patch.updatedAt` is normally omitted, so a fresh timestamp is stamped on every update —
+    // except when a caller explicitly passes one (used to fully revert a job to a prior snapshot,
+    // e.g. undoing a claim() that turned out not to lead anywhere, without even that revert
+    // itself looking like a change).
     update(id, patch) {
       const job = data.jobs[id]
       if (!job) return null
-      Object.assign(job, patch, { updatedAt: new Date().toISOString() })
+      Object.assign(job, patch, patch.updatedAt === undefined ? { updatedAt: new Date().toISOString() } : {})
       persist()
       return job
     },
@@ -70,6 +74,21 @@ export function createJobStore(dataDir) {
       job.stages[key] = { ...job.stages[key], state, message, at: new Date().toISOString() }
       job.updatedAt = job.stages[key].at
       persist()
+    },
+    /**
+     * Atomic compare-and-set: applies `patch` only if the job's current status is one of
+     * `allowedStatuses`, returning the updated job, or null if the job is missing or its status
+     * didn't match (already claimed by someone else). Single-process JSON store: this check and
+     * the mutation below never interleave with another call (no `await` in between), so a plain
+     * check-then-set is already atomic here. The Neon store implements the same contract with a
+     * real SQL `WHERE status = ANY(...)` for cross-instance safety.
+     */
+    claim(id, allowedStatuses, patch) {
+      const job = data.jobs[id]
+      if (!job || !allowedStatuses.includes(job.status)) return null
+      Object.assign(job, patch, { updatedAt: new Date().toISOString() })
+      persist()
+      return job
     },
     /**
      * Removes one history entry (and everything stored on it: preview, pendingUpdate,

@@ -22,7 +22,7 @@ export async function importPendingHistory(store, dataDir, logger) {
     const stamp = () => new Date().toISOString().replace(/[:.]/g, '-')
     let result
     try {
-      result = store.importHistory(JSON.parse(fs.readFileSync(file, 'utf8')))
+      result = await store.importHistory(JSON.parse(fs.readFileSync(file, 'utf8')))
     } catch (err) {
       fs.renameSync(file, `${file}.failed-${stamp()}`)
       logger.error('history import failed', { file: name, error: String(err?.message || err) })
