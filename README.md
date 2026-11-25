@@ -38,6 +38,11 @@ server and are never sent to the browser. Log lines are redacted.
 **Hosted deployment (Render):** see [DEPLOY-RENDER.md](DEPLOY-RENDER.md).
 - **Settings:** Root Directory `tools/blog-publisher`, build `npm ci --omit=dev`, start `node src/server.mjs`, health check `/healthz`.
 - **Storage:** a persistent disk at `/var/data` with `PUBLISHER_DATA_DIR=/var/data`.
+
+**Hosted deployment (Vercel):** see [DEPLOY-VERCEL.md](DEPLOY-VERCEL.md).
+- Serverless functions (`api/index.mjs`, `api/inngest.mjs`) — no persistent disk; job history
+  lives in Neon Postgres and document import/publishing run as durable Inngest functions.
+- Additive, not a replacement: local development and the Render deployment above are unaffected.
 - **Local runs:** `npm run publisher` behaves as before: 127.0.0.1:4310, `data/` folder, repo sitemaps.
 
 ## Statuses
