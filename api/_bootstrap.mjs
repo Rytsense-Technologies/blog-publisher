@@ -1,0 +1,51 @@
+/**
+ * Shared bootstrap for the two Vercel functions (api/index.mjs, api/inngest.mjs) — building the
+ * same config/docs/sanity/store/pipeline wiring server.mjs builds for local/Render, minus the
+ * parts that only make sense for a long-running process (binding a port, the <dataDir>/import/
+ * history merge, the "mark interrupted jobs failed on restart" sweep). Prefixed with `_` so
+ * Vercel does not turn this file into its own API route.
+ */
+import { loadEnv, loadDocFormat, getConfig } from '../src/config.mjs'
+import { createLogger } from '../src/util/log.mjs'
+import { createDocsClient } from '../src/google/docsClient.mjs'
+import { createSanityGateway } from '../src/sanity/sanityGateway.mjs'
+import { safeFetchImage } from '../src/images/safeFetch.mjs'
+import { createStore } from '../src/jobs/storeFactory.mjs'
+import { createPipeline } from '../src/jobs/pipeline.mjs'
+import { loadSiteRoutes, createLiveSiteRoutes } from '../src/siteRoutes.mjs'
+
+export function bootstrap() {
+  // No .env file on Vercel (env vars are already set in the project's dashboard), but loadEnv()
+  // is a harmless no-op when the file doesn't exist.
+  loadEnv()
+  const config = getConfig()
+  const format = loadDocFormat()
+  format.siteOrigin = config.siteOrigin
+  const logger = createLogger(config.dataDir) // VERCEL=1 makes this stdout/stderr-only — see log.mjs
+
+  const docs = createDocsClient(config.google)
+  // Created lazily so the dashboard/functions still start (and list what's missing) without a token.
+  let gateway = null
+  const sanity = new Proxy(
+    {},
+    {
+      get: (_, prop) => (...args) => {
+        if (!gateway) gateway = createSanityGateway(config.sanity)
+        return gateway[prop](...args)
+      },
+    },
+  )
+
+  const fetchImage = (url) => safeFetchImage(url, config.images)
+  const store = createStore(config)
+  const liveRoutes = config.siteRoutes === 'live' ? createLiveSiteRoutes({ siteOrigin: config.siteOrigin, fetchImpl: fetch, logger }) : null
+  const pipeline = createPipeline({
+    docs, sanity, fetchImage, format, config, store, logger, siteOrigin: config.siteOrigin, fetchImpl: fetch,
+    get siteRoutes() {
+      if (config.siteRoutes === 'off') return null
+      return liveRoutes ? liveRoutes() : loadSiteRoutes()
+    },
+  })
+
+  return { config, format, logger, docs, sanity, fetchImage, store, pipeline }
+}

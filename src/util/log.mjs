@@ -15,10 +15,15 @@ function rotateIfLarge(file) {
   }
 }
 
+/**
+ * On Vercel there is no persistent (or even reliably writable) local disk across invocations,
+ * so logs there go to stdout/stderr only — Vercel captures and stores those. Local dev and
+ * Render keep the file (unchanged): `dataDir` is still a real persistent disk there.
+ */
 export function createLogger(dataDir) {
   let file = null
   let lines = 0
-  if (dataDir) {
+  if (dataDir && !process.env.VERCEL) {
     fs.mkdirSync(dataDir, { recursive: true })
     file = path.join(dataDir, 'publisher.log')
     rotateIfLarge(file)

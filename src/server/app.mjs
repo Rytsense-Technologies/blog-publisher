@@ -14,6 +14,7 @@ import { createRateLimiter } from './rateLimit.mjs'
 import { extractDocumentId } from '../google/docUrl.mjs'
 import { PublisherError, redact } from '../util/misc.mjs'
 import { useInngest } from '../inngest/dispatch.mjs'
+import { useNeonStore } from '../jobs/storeFactory.mjs'
 
 const PUBLIC_DIR = path.join(TOOL_ROOT, 'public')
 const STATIC = { '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/styles.css': ['styles.css', 'text/css; charset=utf-8'], '/format': ['../DOC-FORMAT.md', 'text/plain; charset=utf-8'] }
@@ -68,7 +69,12 @@ export function clientIp(req, trustProxy) {
 }
 
 /** Health check: no sign-in, no details. 503 when the history directory is not writable. */
+/**
+ * A writable local disk is only meaningful for the JSON file store (local/Render) — on Vercel
+ * the Neon store needs no local disk at all, so there is nothing filesystem-related to check.
+ */
 function health(config) {
+  if (useNeonStore()) return [200, { status: 'ok' }]
   try {
     if (config.dataDir) fs.accessSync(config.dataDir, fs.constants.W_OK)
     return [200, { status: 'ok' }]
@@ -109,17 +115,17 @@ export function summarize(job) {
   }
 }
 
-export function createApp({ config, auth, pipeline, store, docs, logger, inngest }) {
+export function createApp({ config, auth, pipeline, store, docs, logger, inngest, createLimiter = createRateLimiter }) {
   const limits = {
-    login: createRateLimiter({ limit: 10, windowMs: 15 * 60000 }),
+    login: createLimiter({ limit: 10, windowMs: 15 * 60000 }),
     // Per account name, independent of the (forgeable) forwarded address.
-    loginName: createRateLimiter({ limit: 20, windowMs: 15 * 60000 }),
-    read: createRateLimiter({ limit: 300, windowMs: 60000 }),
-    import: createRateLimiter({ limit: 30, windowMs: 10 * 60000 }),
-    publish: createRateLimiter({ limit: 10, windowMs: 10 * 60000 }),
+    loginName: createLimiter({ limit: 20, windowMs: 15 * 60000 }),
+    read: createLimiter({ limit: 300, windowMs: 60000 }),
+    import: createLimiter({ limit: 30, windowMs: 10 * 60000 }),
+    publish: createLimiter({ limit: 10, windowMs: 10 * 60000 }),
   }
-  const limit = (bucket, key) => {
-    if (!limits[bucket].allow(`${bucket}:${key}`)) throw new PublisherError('Too many requests. Wait a few minutes and try again.', { code: 'RATE_LIMITED', status: 429 })
+  const limit = async (bucket, key) => {
+    if (!(await limits[bucket].allow(`${bucket}:${key}`))) throw new PublisherError('Too many requests. Wait a few minutes and try again.', { code: 'RATE_LIMITED', status: 429 })
   }
 
   return async function handle(req, res) {
@@ -164,9 +170,9 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         })
       }
       if (url.pathname === '/api/login' && req.method === 'POST') {
-        limit('login', ip)
+        await limit('login', ip)
         const body = await readJson(req)
-        limit('loginName', String(body.name || '').trim().toLowerCase().slice(0, 100))
+        await limit('loginName', String(body.name || '').trim().toLowerCase().slice(0, 100))
         if (!auth.enabled) throw new PublisherError('Sign-in is not configured. Set PUBLISHER_ACCOUNTS and PUBLISHER_SESSION_SECRET.', { status: 503 })
         const user = auth.login(body.name, body.password)
         if (!user) {
@@ -184,17 +190,17 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
       const user = auth.userFromRequest(req)
       if (!user) throw new PublisherError('Please sign in.', { code: 'UNAUTHENTICATED', status: 401 })
 
-      if (req.method === 'GET') limit('read', user)
+      if (req.method === 'GET') await limit('read', user)
 
       if (url.pathname === '/api/blog/validate-url' && req.method === 'POST') {
-        limit('import', user)
+        await limit('import', user)
         const { url: docUrl } = await readJson(req)
         const documentId = extractDocumentId(docUrl)
         const doc = await docs.getDocument(documentId)
         return send(res, 200, { ok: true, documentId, title: doc.title || '' })
       }
       if (url.pathname === '/api/blog/import' && req.method === 'POST') {
-        limit('import', user)
+        await limit('import', user)
         const { url: docUrl } = await readJson(req)
         if (useInngest()) {
           // Record the job synchronously (so the dashboard has an id to poll right away), then
@@ -209,7 +215,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 201, job)
       }
       if (url.pathname === '/api/blog/validate' && req.method === 'POST') {
-        limit('import', user)
+        await limit('import', user)
         const { id } = await readJson(req)
         return send(res, 200, await pipeline.revalidate(String(id || '')))
       }
@@ -234,7 +240,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         }
         if (action === 'status' && req.method === 'GET') return send(res, 200, { ...summarize(job), stages: job.stages, lastError: job.lastError || null })
         if (action === 'publish' && req.method === 'POST') {
-          limit('publish', user)
+          await limit('publish', user)
           if (useInngest()) {
             // Same validation publish() would do locally, as an early check — the Inngest
             // function re-checks and claims the job atomically before doing anything, which is
@@ -250,17 +256,17 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           return send(res, 202, summarize(started))
         }
         if (action === 'reupdate/fetch' && req.method === 'POST') {
-          limit('import', user)
+          await limit('import', user)
           const updated = await pipeline.fetchForReupdate(id, user)
           return send(res, 200, { ...summarize(updated), pendingUpdate: updated.pendingUpdate || null })
         }
         if (action === 'reupdate/apply' && req.method === 'POST') {
-          limit('publish', user)
+          await limit('publish', user)
           const updated = await pipeline.applyReupdate(id, user)
           return send(res, 200, summarize(updated))
         }
         if (action === 'delete' && req.method === 'POST') {
-          limit('publish', user)
+          await limit('publish', user)
           // The request body is ignored: what gets deleted comes from the stored entry only.
           const result = await pipeline.deletePost(id, user)
           logger.info('delete requested', { job: id, user, kind: result.removed ? 'history' : 'sanity' })

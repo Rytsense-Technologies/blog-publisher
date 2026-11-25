@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/api/session", "destination": "/api/index" },
+    { "source": "/api/login", "destination": "/api/index" },
+    { "source": "/api/logout", "destination": "/api/index" },
+    { "source": "/api/blog/:path*", "destination": "/api/index" },
+    { "source": "/healthz", "destination": "/api/index" },
+    { "source": "/format", "destination": "/api/index" }
+  ],
+  "functions": {
+    "api/index.mjs": {
+      "maxDuration": 60,
+      "includeFiles": "{config/**,DOC-FORMAT.md}"
+    },
+    "api/inngest.mjs": {
+      "maxDuration": 60,
+      "includeFiles": "{config/**,DOC-FORMAT.md}"
+    }
+  }
+}

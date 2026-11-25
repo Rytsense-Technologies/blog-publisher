@@ -5,6 +5,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { useNeonStore } from './jobs/storeFactory.mjs'
 
 export const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -51,9 +52,9 @@ export function loadCtaLibrary(file = path.join(TOOL_ROOT, 'config', 'cta-librar
   return library
 }
 
-/** Production = a hosted deployment (Render sets RENDER=true on every service) or NODE_ENV=production. */
+/** Production = a hosted deployment (Render sets RENDER=true, Vercel sets VERCEL=1) or NODE_ENV=production. */
 export function isProduction(env = process.env) {
-  return env.NODE_ENV === 'production' || env.RENDER === 'true'
+  return env.NODE_ENV === 'production' || env.RENDER === 'true' || env.VERCEL === '1'
 }
 
 const flag = (value, fallback) => (value === undefined || value === '' ? fallback : value === 'true')
@@ -118,10 +119,12 @@ export function missingSettings(config) {
  * any are present (locally this is never checked, so development behaviour is unchanged).
  * Google/Sanity credentials are not on this list: the dashboard reports those by name.
  */
-export function productionProblems(config) {
+export function productionProblems(config, env = process.env) {
   if (!config.production) return []
   const problems = []
-  if (!config.dataDirExplicit) problems.push('PUBLISHER_DATA_DIR is not set. Point it at the persistent disk (e.g. /var/data), otherwise history is lost on every deploy.')
+  // A local disk is only required for the JSON file store (Render). On Vercel the Neon store is
+  // the persistent one, and there usually isn't a writable disk to point PUBLISHER_DATA_DIR at.
+  if (!useNeonStore(env) && !config.dataDirExplicit) problems.push('PUBLISHER_DATA_DIR is not set. Point it at the persistent disk (e.g. /var/data), otherwise history is lost on every deploy.')
   if (!config.secureCookies) problems.push('PUBLISHER_SECURE_COOKIES=false is not allowed in production (the dashboard is served over HTTPS).')
   if (!config.sessionSecret || config.sessionSecret.length < 32) problems.push('PUBLISHER_SESSION_SECRET must be 32+ characters.')
   if (!config.accounts) problems.push('PUBLISHER_ACCOUNTS is empty: nobody could sign in.')

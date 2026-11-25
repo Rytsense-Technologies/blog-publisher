@@ -29,3 +29,16 @@ CREATE TABLE IF NOT EXISTS publisher_migrations (
   jobs_imported INTEGER NOT NULL DEFAULT 0,
   removed_jobs_imported INTEGER NOT NULL DEFAULT 0
 );
+
+-- Fixed-window rate limiting shared across serverless instances (Vercel): one row per
+-- (key, window) pair, incremented atomically. `key` is "<bucket>:<ip-or-user>", matching the
+-- in-memory limiter's key shape in src/server/rateLimit.mjs.
+CREATE TABLE IF NOT EXISTS publisher_rate_limits (
+  key TEXT NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL,
+  count INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (key, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS publisher_rate_limits_window_start_idx
+  ON publisher_rate_limits (window_start);
