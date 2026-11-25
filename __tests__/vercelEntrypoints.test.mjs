@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { useNeonStore, createStore } from '../src/jobs/storeFactory.mjs'
+import { getConfig, productionProblems } from '../src/config.mjs'
 import { createApp } from '../src/server/app.mjs'
 import { createAuth, hashPassword } from '../src/server/auth.mjs'
 import { silentLogger } from '../src/util/log.mjs'
@@ -87,5 +88,30 @@ describe('/healthz does not depend on a local filesystem once the Neon store is 
       await start('/no/such/unwritable/path')
       expect((await fetch(`${base}/healthz`)).status).toBe(200)
     })
+  })
+})
+
+describe('productionProblems() on Vercel: DATABASE_URL / INNGEST_EVENT_KEY / INNGEST_SIGNING_KEY are required', () => {
+  const SECRET = 't'.repeat(40)
+  const completeEnv = { VERCEL: '1', PUBLISHER_HOST: '0.0.0.0', PUBLISHER_SECURE_COOKIES: 'true', PUBLISHER_SESSION_SECRET: SECRET, PUBLISHER_ACCOUNTS: 'ram:x' }
+
+  it('flags all three when missing', () => {
+    const config = getConfig(completeEnv)
+    const problems = productionProblems(config, completeEnv).join('\n')
+    expect(problems).toContain('DATABASE_URL')
+    expect(problems).toContain('INNGEST_EVENT_KEY')
+    expect(problems).toContain('INNGEST_SIGNING_KEY')
+  })
+
+  it('passes once everything (including the Vercel-only vars) is set', () => {
+    const env = { ...completeEnv, DATABASE_URL: 'postgres://user:pass@host/db', INNGEST_EVENT_KEY: 'x', INNGEST_SIGNING_KEY: 'y' }
+    const config = getConfig(env)
+    expect(productionProblems(config, env)).toEqual([])
+  })
+
+  it('does NOT require Inngest/Neon vars for a Render deployment (Render stays fully supported, unaffected by Vercel)', () => {
+    const env = { RENDER: 'true', PUBLISHER_HOST: '0.0.0.0', PUBLISHER_DATA_DIR: '/var/data', PUBLISHER_SECURE_COOKIES: 'true', PUBLISHER_SESSION_SECRET: SECRET, PUBLISHER_ACCOUNTS: 'ram:x' }
+    const config = getConfig(env)
+    expect(productionProblems(config, env)).toEqual([])
   })
 })

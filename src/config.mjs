@@ -129,5 +129,10 @@ export function productionProblems(config, env = process.env) {
   if (!config.sessionSecret || config.sessionSecret.length < 32) problems.push('PUBLISHER_SESSION_SECRET must be 32+ characters.')
   if (!config.accounts) problems.push('PUBLISHER_ACCOUNTS is empty: nobody could sign in.')
   if (['127.0.0.1', 'localhost', '::1'].includes(config.host)) problems.push(`PUBLISHER_HOST=${config.host} is unreachable from the hosting proxy. Remove it (production binds 0.0.0.0).`)
+  if (env.VERCEL === '1') {
+    if (!env.DATABASE_URL) problems.push('DATABASE_URL is not set. Required on Vercel: this is the Neon job store, the only persistent history there is.')
+    if (!env.INNGEST_EVENT_KEY) problems.push('INNGEST_EVENT_KEY is not set. Required on Vercel to dispatch durable import/publish jobs.')
+    if (!env.INNGEST_SIGNING_KEY) problems.push('INNGEST_SIGNING_KEY is not set. Required on Vercel so /api/inngest only accepts requests actually signed by Inngest.')
+  }
   return problems
 }

@@ -43,6 +43,12 @@ describe('secrets', () => {
     const out = redact('key -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- token skAbCdEfGhIjKlMnOpQrStUvWxYz012345 Bearer abc.def ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 github_pat_11ABCDEFG0123456789_abcdefghijklmnop')
     expect(out).not.toMatch(/abc\n|skAbCdEf|abc\.def|ghp_AbCd|github_pat_11/)
   })
+  it('redacts the credentials in a Neon/Postgres DATABASE_URL, keeping the host visible', () => {
+    const out = redact('postgres://neondb_owner:AbCdEf123Secret@ep-cool-river-123.aws.neon.tech/neondb?sslmode=require')
+    expect(out).not.toContain('AbCdEf123Secret')
+    expect(out).not.toContain('neondb_owner')
+    expect(out).toContain('postgres://[redacted]@ep-cool-river-123.aws.neon.tech/neondb')
+  })
   it('parses .env values with quotes and \\n escapes', () => {
     expect(parseEnvFile('A=1\n# c\nB="x\\ny"\nC=\'q\'\nD=scrypt$a$b')).toEqual({ A: '1', B: 'x\ny', C: 'q', D: 'scrypt$a$b' })
   })

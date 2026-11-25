@@ -36,6 +36,7 @@ const SECRET_PATTERNS = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, // GitHub tokens
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /(access_token=)[^&\s]+/g,
+  /(postgres(?:ql)?:\/\/)[^@\s]+(?=@)/gi, // DATABASE_URL — keeps the scheme/host visible, drops user:password
 ]
 
 /** Removes anything that looks like a credential from text before it is logged or returned. */
