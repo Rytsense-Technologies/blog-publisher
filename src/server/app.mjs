@@ -72,13 +72,23 @@ export function clientIp(req, trustProxy) {
   return req.socket.remoteAddress || 'unknown'
 }
 
-/** Health check: no sign-in, no details. 503 when the history directory is not writable. */
 /**
- * A writable local disk is only meaningful for the JSON file store (local/Render) — on Vercel
- * the Neon store needs no local disk at all, so there is nothing filesystem-related to check.
+ * Health check: no sign-in, no details in the response body ever (never a connection string, a
+ * database error message, or anything else from `err`).
+ *  - JSON file store (local/Render, unchanged): 503 if the history directory isn't writable.
+ *  - Neon store (Vercel): a writable local disk means nothing there, so instead this runs a
+ *    bounded SELECT 1 through the store's own connection (store.ping()) and is 503 if that
+ *    fails or times out.
  */
-function health(config) {
-  if (useNeonStore()) return [200, { status: 'ok' }]
+async function health(config, store) {
+  if (useNeonStore()) {
+    try {
+      await store.ping()
+      return [200, { status: 'ok' }]
+    } catch {
+      return [503, { status: 'database-unavailable' }]
+    }
+  }
   try {
     if (config.dataDir) fs.accessSync(config.dataDir, fs.constants.W_OK)
     return [200, { status: 'ok' }]
@@ -139,7 +149,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
     if (config.secureCookies) res.setHeader('strict-transport-security', HSTS_VALUE)
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/healthz') {
-        const [status, body] = health(config)
+        const [status, body] = await health(config, store)
         return send(res, status, body)
       }
       if (req.method === 'GET' && STATIC[url.pathname]) {

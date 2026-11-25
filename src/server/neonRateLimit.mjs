@@ -7,6 +7,13 @@
  * each key's first hit like the in-memory version — a standard, simpler fixed-window approach
  * that is equally effective at stopping abuse and, unlike a per-key sliding start, is a single
  * atomic UPSERT with no read-then-write race.
+ *
+ * allow() does not clean up expired rows itself (it used to, via an unawaited fire-and-forget
+ * DELETE — removed: on Vercel, a function instance can be frozen right after the response is
+ * sent, so that work had no real guarantee of ever running, and awaiting it here would add
+ * latency to every rate-limit decision for a concern that has nothing to do with the decision
+ * itself). Expired-row cleanup is now scripts/cleanup-rate-limits.mjs, run independently of any
+ * request — see that file and DEPLOY-VERCEL.md for how to schedule it.
  */
 export function createNeonRateLimiter(sql, { limit, windowMs }) {
   return {
@@ -18,15 +25,6 @@ export function createNeonRateLimiter(sql, { limit, windowMs }) {
         ON CONFLICT (key, window_start) DO UPDATE SET count = publisher_rate_limits.count + 1
         RETURNING count
       `
-      // Cheap, unsynchronized housekeeping — fine if it occasionally runs twice or not at all.
-      // A failure here (sync throw or async rejection) must never affect allow()'s own result.
-      if (Math.random() < 0.01) {
-        try {
-          sql`DELETE FROM publisher_rate_limits WHERE window_start < ${new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()}`.catch(() => {})
-        } catch {
-          // ignore — best-effort cleanup only
-        }
-      }
       return rows[0].count <= limit
     },
   }

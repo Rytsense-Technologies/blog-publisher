@@ -17,6 +17,9 @@ export function createFakeSql() {
   function exec(text, values) {
     calls.push(text)
     if (failWhen && failWhen(text)) throw new Error('fake sql: simulated database failure')
+    if (text.trim() === 'SELECT 1') {
+      return [{ '?column?': 1 }]
+    }
     if (text.includes('INSERT INTO publisher_rate_limits')) {
       // The real query is a single atomic statement (INSERT ... ON CONFLICT ... DO UPDATE ...
       // RETURNING) — read-modify-write happens in this one exec() call, with no `await` in
@@ -31,9 +34,14 @@ export function createFakeSql() {
       return [{ count }]
     }
     if (text.includes('DELETE FROM publisher_rate_limits')) {
-      const [cutoff] = values
-      for (const [k, row] of rateLimits) if (row.window_start < cutoff) rateLimits.delete(k)
-      return []
+      // Used by scripts/cleanup-rate-limits.mjs: DELETE ... WHERE (key, window_start) IN
+      // (SELECT ... WHERE window_start < $1 LIMIT $2) RETURNING key. Batch-limited and returns
+      // what it deleted, matching the real query's shape.
+      const [cutoff, batchSize] = values
+      const matching = [...rateLimits.entries()].filter(([, row]) => row.window_start < cutoff)
+      const toDelete = batchSize === undefined ? matching : matching.slice(0, batchSize)
+      for (const [k] of toDelete) rateLimits.delete(k)
+      return toDelete.map(([, row]) => ({ key: row.key }))
     }
     if (text.includes('INSERT INTO publisher_jobs')) {
       const [id, status, created_at, updated_at, payload] = values
@@ -107,6 +115,11 @@ export function createFakeSql() {
     return Promise.resolve(exec(strings.join('?'), values))
   }
   sql.transaction = async (queries) => Promise.all(queries)
+  // The real driver's sql.query(text, params) — a plain string + positional params, used by
+  // scripts that build SQL as strings instead of tagged templates (schema application,
+  // migrate-history.mjs's publisher_migrations lookups via the real client, the rate-limit
+  // cleanup script). Routed through the same exec() dispatcher as the tagged-template path.
+  sql.query = (text, params = []) => Promise.resolve(exec(text, params))
   sql._jobs = jobs
   sql._removed = removed
   sql._migrations = migrations

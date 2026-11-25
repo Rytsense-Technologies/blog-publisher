@@ -11,6 +11,7 @@
     "start": "node src/server.mjs",
     "hash-password": "node scripts/hash-password.mjs",
     "migrate-history": "node scripts/migrate-history.mjs",
+    "cleanup-rate-limits": "node scripts/cleanup-rate-limits.mjs",
     "test": "vitest run",
     "test:integration": "vitest run __tests__/neonIntegration.test.mjs"
   },

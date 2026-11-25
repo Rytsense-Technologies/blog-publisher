@@ -97,17 +97,12 @@ describe('createNeonRateLimiter', () => {
       // refused, not silently let through.
     })
 
-    it('a failure in the unawaited housekeeping delete does not affect the result', async () => {
-      const sql = createFakeSql()
-      sql._failWhen((text) => text.includes('DELETE FROM publisher_rate_limits'))
-      const limiter = createNeonRateLimiter(sql, { limit: 3, windowMs: 60000 })
-      const originalRandom = Math.random
-      Math.random = () => 0 // force the probabilistic cleanup branch to run every call
-      try {
-        await expect(limiter.allow('k')).resolves.toBe(true)
-      } finally {
-        Math.random = originalRandom
-      }
-    })
+  })
+
+  it('M4: allow() never issues any cleanup/DELETE query itself — that moved to scripts/cleanup-rate-limits.mjs, run independently of any request', async () => {
+    const sql = createFakeSql()
+    const limiter = createNeonRateLimiter(sql, { limit: 3, windowMs: 60000 })
+    for (let i = 0; i < 20; i++) await limiter.allow('k') // well past where the old 1%-chance cleanup would very likely have fired at least once
+    expect(sql._calls.some((c) => c.includes('DELETE'))).toBe(false)
   })
 })

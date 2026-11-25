@@ -18,6 +18,26 @@ export { STAGES, emptyStages }
 
 export function createNeonJobStore(sql) {
   return {
+    /**
+     * Lightweight connectivity check for /healthz (src/server/app.mjs) — not part of the
+     * baseline store interface the JSON file store also implements, since that store has
+     * nothing equivalent to "ping" (its own health check is a plain filesystem check instead).
+     * Reuses this store's own `sql` client — no second connection is created. Bounded by
+     * `timeoutMs` so a health request can never hang on a slow/unreachable database; the error
+     * itself is left for the caller to decide how much (if anything) to surface.
+     */
+    async ping(timeoutMs = 3000) {
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Neon ping timed out')), timeoutMs)
+        timer.unref?.()
+      })
+      try {
+        await Promise.race([sql`SELECT 1`, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+    },
     async create(fields) {
       const now = new Date().toISOString()
       const job = { id: crypto.randomUUID(), createdAt: now, updatedAt: now, status: 'importing', stages: emptyStages(), errors: [], warnings: [], ...fields }

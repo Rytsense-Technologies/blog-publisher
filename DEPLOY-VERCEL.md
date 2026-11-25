@@ -14,7 +14,7 @@ untouched by any of this — this is a separate, additive deployment target.
 | Static assets | `public/index.html`, `app.js`, `styles.css` are served directly by Vercel from `public/` — never through a function |
 | Job store | **Neon Postgres** (`publisher_jobs`, `publisher_removed_jobs`, `publisher_migrations`, `publisher_rate_limits` — `src/db/schema.sql`). No local disk is used or needed |
 | Background work | Document import/analysis and publishing run as **durable Inngest functions** (`src/inngest/functions.mjs`), triggered by events the HTTP routes send; the routes themselves return immediately (202) with an id to poll |
-| Health check | `GET /healthz` → `200 {"status":"ok"}` — checks nothing filesystem-related when the Neon store is active |
+| Health check | `GET /healthz` → `200 {"status":"ok"}` when the Neon store is active, this runs a real, bounded `SELECT 1` through it (not a filesystem check — there's no local disk to check); `503 {"status":"database-unavailable"}` if that fails or times out |
 | Secrets | Vercel Environment Variables only. Never sent to the browser. No `.env` file on Vercel |
 
 Production mode turns on automatically on Vercel (`VERCEL=1`). In production the app **refuses to
@@ -250,6 +250,37 @@ TEST_DATABASE_URL=<a separate, disposable Neon database or branch — never DATA
   `ON CONFLICT` clause, unlike `store.create()`). This is intentional — it is not a workaround —
   and is called out explicitly in that test's own comments.
 - Never point `TEST_DATABASE_URL` at the Neon project backing this project's real deployment.
+
+## Running the rate-limit cleanup (optional, recommended periodically)
+
+`publisher_rate_limits` gets one row per (rate-limit bucket, time window) the Neon-backed
+limiter sees, and nothing deletes an old one automatically — that housekeeping used to happen
+inline, probabilistically, inside every rate-limit check, but was removed (it was fired without
+being awaited, and a Vercel function instance can be frozen right after its response is sent, so
+it had no real guarantee of ever completing; awaiting it inline instead would have added latency
+to every rate-limit decision for a concern unrelated to the decision itself). Cleanup is now a
+standalone script, run independently of any request:
+
+```bash
+DATABASE_URL=<neon pooled connection string> npm run cleanup-rate-limits
+# optional flags, both default to sensible values:
+#   --max-age-hours=2   (delete rows older than this; windows are at most 15 minutes in this app)
+#   --batch-size=1000   (rows per DELETE statement, so one run never locks/scans everything at once)
+```
+
+**This repo does not run this on a schedule, and nothing wires it into `vercel.json`.** Whether
+and how often to run it is your call; some options if you want it automatic:
+- **Vercel Cron Jobs** — add a `crons` entry to `vercel.json` pointing at a small wrapper
+  endpoint that calls `cleanupRateLimits()` (Vercel Cron Jobs invoke an HTTP endpoint, not an
+  arbitrary script, so this needs a thin `api/` route around the function in
+  `scripts/cleanup-rate-limits.mjs` if you want this route). This is a deliberate choice to make,
+  not something this migration enables for you — Cron Jobs have their own billing/plan
+  implications on Vercel.
+- **A scheduled GitHub Actions workflow** (or any other scheduler you already run) that checks
+  out this repo and runs the `npm run cleanup-rate-limits` command above with `DATABASE_URL` set
+  as a secret.
+- **Just run it by hand occasionally.** The table grows slowly (one row per limiter bucket per
+  window), so there's no urgency — this is housekeeping, not a correctness requirement.
 
 ## Credentials to rotate before going live
 

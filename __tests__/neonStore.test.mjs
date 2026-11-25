@@ -120,4 +120,24 @@ describe('Neon job store — same contract as the JSON file store', () => {
     const store = createNeonJobStore(createFakeSql())
     await expect(store.flush()).resolves.toBeUndefined()
   })
+
+  describe('ping() (M1: /healthz\'s Neon connectivity check)', () => {
+    it('resolves when SELECT 1 succeeds', async () => {
+      const store = createNeonJobStore(createFakeSql())
+      await expect(store.ping()).resolves.toBeUndefined()
+    })
+
+    it('rejects when the query itself fails', async () => {
+      const sql = createFakeSql()
+      sql._failWhen(() => true) // every query fails, including SELECT 1
+      const store = createNeonJobStore(sql)
+      await expect(store.ping()).rejects.toThrow()
+    })
+
+    it('rejects on its own bounded timeout instead of hanging forever when the database never responds', async () => {
+      const hangingSql = () => new Promise(() => {}) // never resolves or rejects on its own
+      const store = createNeonJobStore(hangingSql)
+      await expect(store.ping(50)).rejects.toThrow(/timed out/)
+    })
+  })
 })

@@ -64,13 +64,14 @@ describe('createStore()', () => {
   })
 })
 
-describe('/healthz does not depend on a local filesystem once the Neon store is active', () => {
+describe('/healthz (M1: Neon mode runs a real, bounded connectivity check instead of always reporting ok)', () => {
   let server
   let base
   afterEach(() => server?.close())
 
-  async function start(dataDir) {
+  async function start(dataDir, storeOverrides = {}) {
     const t = setup({ docJson: sampleBlogDoc() })
+    Object.assign(t.store, storeOverrides)
     const auth = createAuth({ accounts: `ram:${hashPassword('a-long-password-1')}`, sessionSecret: 'q'.repeat(40), secureCookies: false })
     const config = { ...t.config, dataDir, google: {}, sanity: {} }
     server = http.createServer(createApp({ config, auth, pipeline: t.pipeline, store: t.store, docs: t.docs, logger: silentLogger }))
@@ -78,17 +79,42 @@ describe('/healthz does not depend on a local filesystem once the Neon store is 
     base = `http://127.0.0.1:${server.address().port}`
   }
 
-  it('is 503 for an unwritable dataDir with the JSON store (unchanged behaviour)', async () => {
+  it('JSON-store mode (unchanged): 503 for an unwritable dataDir', async () => {
     await start('/no/such/unwritable/path')
     expect((await fetch(`${base}/healthz`)).status).toBe(503)
   })
 
-  it('is 200 for the same unwritable dataDir once PUBLISHER_STORE=neon is set — nothing on disk is checked', async () => {
+  it('Neon-store mode: 200 when ping() succeeds, regardless of any local dataDir', async () => {
     await withEnv({ PUBLISHER_STORE: 'neon' }, async () => {
-      await start('/no/such/unwritable/path')
-      expect((await fetch(`${base}/healthz`)).status).toBe(200)
+      await start('/no/such/unwritable/path', { ping: async () => {} })
+      const res = await fetch(`${base}/healthz`)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ status: 'ok' })
     })
   })
+
+  it('Neon-store mode: 503 when ping() rejects (database unreachable or misconfigured), and the body never leaks the error', async () => {
+    await withEnv({ PUBLISHER_STORE: 'neon' }, async () => {
+      await start('/tmp', {
+        ping: async () => {
+          throw new Error('connection refused to postgres://neondb_owner:ASecret123@ep-host.neon.tech/neondb')
+        },
+      })
+      const res = await fetch(`${base}/healthz`)
+      expect(res.status).toBe(503)
+      const text = await res.text()
+      expect(text).toBe('{"status":"database-unavailable"}')
+      expect(text).not.toMatch(/ASecret123|neondb_owner|connection refused/)
+    })
+  })
+
+  // The bounded timeout itself lives inside createNeonJobStore()'s ping() (store.ping is a
+  // dependency health() just awaits — it has no timeout of its own), so that's unit-tested
+  // directly against it in neonStore.test.mjs rather than here: mocking store.ping() to hang at
+  // this HTTP level would bypass the real timeout logic entirely and just hang this test too.
+  // What IS tested here (above) is the half that's actually app.mjs's responsibility: whatever
+  // error store.ping() eventually produces — including a real timeout — is handled as 503
+  // without leaking details, never left to propagate as a 500 or an unhandled rejection.
 })
 
 describe('productionProblems() on Vercel: DATABASE_URL / INNGEST_EVENT_KEY / INNGEST_SIGNING_KEY are required', () => {
