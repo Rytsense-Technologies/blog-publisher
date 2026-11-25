@@ -1,0 +1,29 @@
+{
+  "name": "rytsense-blog-publisher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Google Docs -> Sanity blog publisher dashboard. Deployed on its own (see DEPLOY-RENDER.md); not part of the website build.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20 <25"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "hash-password": "node scripts/hash-password.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.1",
+    "@sanity/client": "6.29.1",
+    "inngest": "^4.27.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.1"
+  },
+"overrides": {
+  "inngest": {
+    "zod": "$zod"
+  }
+}
+}

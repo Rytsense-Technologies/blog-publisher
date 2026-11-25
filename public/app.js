@@ -1,0 +1,402 @@
+// Blog publisher dashboard. Talks only to this server's /api; never sees credentials.
+const $ = (id) => document.getElementById(id)
+const el = (tag, attrs = {}, ...children) => {
+  const n = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') n.className = v
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v)
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v)
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) n.append(c instanceof Node ? c : document.createTextNode(String(c)))
+  return n
+}
+
+let currentJobId = null
+let pollTimer = null
+
+async function api(path, { method = 'GET', body } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: method === 'GET' ? {} : { 'content-type': 'application/json', 'x-publisher-request': '1' },
+    body: body ? JSON.stringify(body) : undefined,
+    credentials: 'same-origin',
+  })
+  const json = await res.json().catch(() => ({}))
+  if (res.status === 401 && path !== '/api/login') showLogin()
+  if (!res.ok) throw Object.assign(new Error(json.error || `HTTP ${res.status}`), { status: res.status })
+  return json
+}
+
+const STATUS_LABEL = {
+  importing: 'Importing', ready: 'Ready to publish', invalid: 'Needs fixes', publishing: 'Publishing',
+  sanity_published: 'SANITY_PUBLISHED', failed: 'Failed', deleted: 'Deleted from Sanity',
+}
+// Template row in the import preview: the Studio name, plus where it came from.
+function templateText(p, f) {
+  const t = p.template
+  if (!t) return f.templateVariant || '—' // preview stored before template labels existed
+  if (!t.value) return 'Not recognised — see the problems above'
+  return t.fromDoc ? `${t.label} (${t.value}) — from the Template line` : `${t.label} — no Template line in the Doc`
+}
+const pill = (status) => el('span', { class: `pill ${status}` }, STATUS_LABEL[status] || status)
+const fmt = (iso) => (iso ? new Date(iso).toLocaleString() : '—')
+
+// ── Session ───────────────────────────────────────────────────────────────
+function showLogin() {
+  $('scopeInfo').hidden = true
+  $('loginCard').hidden = false
+  $('app').hidden = true
+  $('who').hidden = true
+}
+
+async function boot() {
+  const s = await api('/api/session')
+  if (s.missingSettings?.length) {
+    $('missing').hidden = false
+    $('missing').textContent = `Setup incomplete — set in tools/blog-publisher/.env: ${s.missingSettings.join(', ')}`
+  }
+  if (!s.user) return showLogin()
+  $('scopeInfo').hidden = false
+  $('loginCard').hidden = true
+  $('app').hidden = false
+  $('who').hidden = false
+  $('whoName').textContent = s.user
+  loadHistory()
+}
+
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  $('loginError').textContent = ''
+  const f = new FormData(e.target)
+  try {
+    await api('/api/login', { method: 'POST', body: { name: f.get('name'), password: f.get('password') } })
+    e.target.reset()
+    boot()
+  } catch (err) {
+    $('loginError').textContent = err.message
+  }
+})
+$('logout').addEventListener('click', async () => {
+  await api('/api/logout', { method: 'POST' }).catch(() => {})
+  showLogin()
+})
+
+// ── Import ────────────────────────────────────────────────────────────────
+const busy = (btn, on, label) => {
+  btn.disabled = on
+  if (label) btn.textContent = label
+}
+
+$('validateUrlBtn').addEventListener('click', async () => {
+  const btn = $('validateUrlBtn')
+  $('importMsg').textContent = ''
+  busy(btn, true, 'Checking…')
+  try {
+    const r = await api('/api/blog/validate-url', { method: 'POST', body: { url: $('docUrl').value } })
+    $('importMsg').textContent = `✓ Document found: "${r.title}". Click Import.`
+  } catch (err) {
+    $('importMsg').textContent = `✗ ${err.message}`
+  } finally {
+    busy(btn, false, 'Validate URL')
+  }
+})
+
+$('importForm').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const btn = $('importBtn')
+  $('importMsg').textContent = 'Fetching the document, checking content and images…'
+  busy(btn, true, 'Importing…')
+  try {
+    const job = await api('/api/blog/import', { method: 'POST', body: { url: $('docUrl').value } })
+    $('importMsg').textContent = job.status === 'ready' ? '✓ Imported. Review the preview, then Publish.' : job.status === 'invalid' ? 'Imported with problems — see the preview.' : `✗ ${job.lastError?.message || 'Import failed.'}`
+    openJob(job.id)
+    loadHistory()
+  } catch (err) {
+    $('importMsg').textContent = `✗ ${err.message}`
+  } finally {
+    busy(btn, false, 'Import')
+  }
+})
+
+// ── Job view ──────────────────────────────────────────────────────────────
+async function openJob(id) {
+  currentJobId = id
+  $('jobArea').hidden = false
+  const job = await api(`/api/blog/${id}/preview`)
+  renderPreview(job)
+  renderStatus(job)
+  if (job.status === 'publishing') startPolling()
+  $('jobArea').scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function renderPreview(job) {
+  const p = job.preview
+  const probs = $('problems')
+  probs.replaceChildren()
+  if (job.errors?.length) probs.append(el('ul', { class: 'problems errors' }, el('strong', {}, `${job.errors.length} problem(s) — fix them in the Google Doc, then Re-validate`), job.errors.map((x) => el('li', {}, x))))
+  if (job.warnings?.length) probs.append(el('ul', { class: 'problems warnings' }, el('strong', {}, 'Warnings (publishing is allowed)'), job.warnings.map((x) => el('li', {}, x))))
+  if (!p) {
+    $('fields').replaceChildren()
+    $('content').replaceChildren(el('p', { class: 'muted' }, job.error || 'No preview.'))
+    return
+  }
+  const f = p.fields
+  const rows = [
+    ['Title', f.title], ['Slug', f.slug], ['Region', f.region === 'us' ? 'US' : f.region === 'global' ? 'Global' : '—'],
+    ['Blog URL', p.blogUrl], ['Sanity ID', p.sanityDocumentId], ['SEO title', `${f.seoTitle} (${f.seoTitle.length})`],
+    ['SEO description', `${f.seoDescription} (${f.seoDescription.length})`], ['Excerpt', f.excerpt || '—'],
+    ['Author', f.authorName], ['Category', f.categoryName], ['Template', templateText(p, f)],
+    ['Focus keyword', f.focusKeyword || '—'], ['Publish date', f.publishedAt ? fmt(f.publishedAt) : 'When published'],
+    ['Words', p.wordCount], ['CTAs', p.ctaCount ?? (p.ctas || []).length],
+    ['Sidebar CTA', p.hasSidebarCta ? 'Set in this Doc' : 'Sitewide default'],
+  ]
+  $('fields').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v ?? '—')]))
+
+  $('images').replaceChildren(
+    ...(p.images || []).map((img) =>
+      el('div', { class: `img${img.ok ? '' : ' bad'}` },
+        img.ok && img.previewUrl ? el('img', { src: img.previewUrl, alt: img.alt || '', referrerpolicy: 'no-referrer', loading: 'lazy' }) : null,
+        el('div', {}, el('strong', {}, img.label), el('br'), `Alt: ${img.alt || 'MISSING'}`, el('br'),
+          img.ok ? `${img.width || '?'}×${img.height || '?'} · ${Math.round((img.bytes || 0) / 1024)} KB` : img.error),
+      ),
+    ),
+  )
+  if (!p.images?.length) $('images').append(el('p', { class: 'muted' }, 'No images.'))
+  // bodyHtml/faqHtml are built server-side from escaped text (src/preview.mjs).
+  $('content').innerHTML = p.bodyHtml || '<p>(empty)</p>'
+  $('sidebarCta').innerHTML = p.sidebarCtaHtml || '<p class="muted">No Sidebar CTA block in this Doc — the live page will show the sitewide default.</p>'
+  $('faqTitle').textContent = `FAQs (${p.faqCount})`
+  $('faqs').innerHTML = p.faqHtml || '<p>No FAQ section.</p>'
+  $('links').replaceChildren(...(p.links || []).map((l) => el('li', {}, l.type === 'internalLink' ? `Internal → ${l.ref}  (${l.href})` : `${l.href}${l.noFollow ? ' · nofollow' : ''}${l.openInNewTab ? ' · new tab' : ''}`)))
+  if (!p.links?.length) $('links').append(el('li', {}, 'No links.'))
+}
+
+function renderStatus(job) {
+  const stages = job.stages || {}
+  $('stages').replaceChildren(
+    ...Object.values(stages).map((s) =>
+      el('li', { class: s.state }, el('span', { class: 'dot' }, s.state === 'done' ? '✓' : s.state === 'failed' ? '!' : ''),
+        el('div', {}, s.label, ' ', s.state !== 'pending' ? el('span', { class: `pill ${s.state === 'done' ? 'ok' : s.state}` }, s.state) : null, s.message ? el('small', {}, s.message) : null)),
+    ),
+  )
+  $('jobError').textContent = job.lastError?.message || job.error || ''
+  const actions = $('jobActions')
+  actions.replaceChildren(el('span', {}, 'Status: ', pill(job.status)))
+  $('publishBtn').disabled = !(job.status === 'ready' || job.canRetryPublish)
+  $('publishBtn').textContent = job.status === 'failed' ? 'Retry publish' : 'Publish'
+  $('revalidateBtn').disabled = Boolean(job.sanityDocumentId) || job.status === 'publishing'
+  // Final state: the published document exists in Sanity. The website is built and deployed separately.
+  const result = $('result')
+  result.hidden = job.status !== 'sanity_published'
+  if (job.status === 'sanity_published') {
+    result.replaceChildren(
+      el('strong', {}, '✓ SANITY_PUBLISHED'),
+      el('span', { class: 'kv' }, 'Sanity document ID: ', el('code', {}, job.sanityDocumentId)),
+      el('span', { class: 'kv' }, 'Blog URL: ', el('code', {}, job.blogUrl)),
+      el('small', {}, `Published ${fmt(job.publishedAt)}. The page appears on the website after the next site build and upload.`),
+    )
+  }
+}
+
+function startPolling() {
+  clearInterval(pollTimer)
+  pollTimer = setInterval(async () => {
+    if (!currentJobId) return
+    try {
+      const s = await api(`/api/blog/${currentJobId}/status`)
+      renderStatus(s)
+      if (s.status !== 'publishing') {
+        clearInterval(pollTimer)
+        loadHistory()
+      }
+    } catch {
+      clearInterval(pollTimer)
+    }
+  }, 2500)
+}
+
+$('publishBtn').addEventListener('click', async () => {
+  if (!currentJobId) return
+  const job = await api(`/api/blog/${currentJobId}/preview`)
+  if (!confirm(`Publish "${job.title}" to Sanity?\n\nSanity ID: ${job.preview?.sanityDocumentId}\nBlog URL: ${job.blogUrl}\n\nIt is created as a published post in the production dataset.`)) return
+  try {
+    await api(`/api/blog/${currentJobId}/publish`, { method: 'POST' })
+    startPolling()
+  } catch (err) {
+    $('jobError').textContent = err.message
+  }
+})
+
+$('revalidateBtn').addEventListener('click', async () => {
+  if (!currentJobId) return
+  busy($('revalidateBtn'), true, 'Re-validating…')
+  try {
+    const job = await api('/api/blog/validate', { method: 'POST', body: { id: currentJobId } })
+    await openJob(job.id)
+  } catch (err) {
+    $('jobError').textContent = err.message
+  } finally {
+    busy($('revalidateBtn'), false, 'Re-validate')
+  }
+})
+
+// ── History ───────────────────────────────────────────────────────────────
+async function loadHistory() {
+  const { jobs } = await api('/api/blog/history')
+  $('history').replaceChildren(
+    ...jobs.map((j) =>
+      el('tr', {},
+        el('td', { class: 't' }, el('button', { class: 'link', type: 'button', onclick: () => openJob(j.id) }, j.title), el('a', { href: j.docUrl, target: '_blank', rel: 'noopener' }, 'Google Doc')),
+        el('td', {}, j.region === 'us' ? 'US' : j.region === 'global' ? 'Global' : '—'),
+        el('td', {}, j.slug || '—'),
+        el('td', {}, j.sanityDocumentId || '—'),
+        el('td', { class: 'url' }, j.blogUrl || '—'),
+        el('td', {}, pill(j.status === 'deleted' ? 'deleted' : j.status), j.error ? el('div', { class: 'error' }, j.error) : null),
+        el('td', {}, fmt(j.createdAt), el('br'), el('small', {}, j.createdBy || '')),
+        el('td', {}, fmt(j.publishedAt)),
+        el('td', {}, j.lastUpdatedAt ? [fmt(j.lastUpdatedAt), el('br'), el('small', {}, j.lastUpdatedBy || '')] : j.deletedAt ? [el('small', {}, `Deleted ${fmt(j.deletedAt)} by ${j.deletedBy || ''}`)] : '—'),
+        el('td', { class: 'actions' },
+          j.canRetryPublish ? el('button', { class: 'btn small', type: 'button', onclick: () => openJob(j.id) }, 'Open & retry') : null,
+          j.canReupdate ? el('button', { class: 'btn small', type: 'button', onclick: () => openReupdate(j) }, 'Re-update') : null,
+          j.canDelete ? el('button', { class: 'btn small danger', type: 'button', onclick: () => openDelete(j) }, 'Delete') : null,
+        ),
+      ),
+    ),
+  )
+  if (!jobs.length) $('history').append(el('tr', {}, el('td', { colspan: 10, class: 'muted' }, 'Nothing published yet.')))
+}
+$('refreshHistory').addEventListener('click', loadHistory)
+
+// ── Re-update ─────────────────────────────────────────────────────────────
+let reupdateJob = null
+
+function resetReupdateDialog() {
+  $('reupdateConfirmStep').hidden = false
+  $('reupdatePreviewStep').hidden = true
+  $('reupdateProblems').replaceChildren()
+  $('reupdateDiff').replaceChildren()
+  $('reupdateSidebarCta').replaceChildren()
+  $('reupdateError').textContent = ''
+  busy($('reupdateFetchBtn'), false, 'Yes, Fetch Latest Content')
+  busy($('reupdateApplyBtn'), false, 'Update Existing Blog')
+}
+
+function openReupdate(job) {
+  reupdateJob = job
+  resetReupdateDialog()
+  $('reupdateDialog').showModal()
+}
+
+function closeReupdate() {
+  $('reupdateDialog').close()
+  reupdateJob = null
+}
+$('reupdateCancelBtn').addEventListener('click', closeReupdate)
+$('reupdateCancelBtn2').addEventListener('click', closeReupdate)
+
+$('reupdateFetchBtn').addEventListener('click', async () => {
+  if (!reupdateJob) return
+  busy($('reupdateFetchBtn'), true, 'Fetching…')
+  try {
+    const job = await api(`/api/blog/${reupdateJob.id}/reupdate/fetch`, { method: 'POST' })
+    renderReupdatePreview(job)
+  } catch (err) {
+    $('reupdateError').textContent = err.message
+  } finally {
+    busy($('reupdateFetchBtn'), false, 'Yes, Fetch Latest Content')
+  }
+})
+
+function renderReupdatePreview(job) {
+  const p = job.pendingUpdate
+  $('reupdateConfirmStep').hidden = true
+  $('reupdatePreviewStep').hidden = false
+  const probs = $('reupdateProblems')
+  probs.replaceChildren()
+  if (p.errors?.length) probs.append(el('ul', { class: 'problems errors' }, el('strong', {}, `${p.errors.length} problem(s) — fix them in the Google Doc, then fetch again`), p.errors.map((x) => el('li', {}, x))))
+  if (p.warnings?.length) probs.append(el('ul', { class: 'problems warnings' }, el('strong', {}, 'Warnings (update is still allowed)'), p.warnings.map((x) => el('li', {}, x))))
+
+  const rows = p.diff?.rows || []
+  $('reupdateDiff').replaceChildren(
+    el('thead', {}, el('tr', {}, el('th', {}, 'Field'), el('th', {}, 'Current'), el('th', {}, 'New'))),
+    el('tbody', {},
+      rows.map((r) =>
+        el('tr', { class: r.changed ? 'changed' : '' },
+          el('td', {}, r.label),
+          el('td', { class: r.changed ? 'before' : 'unchanged' }, r.before ?? '—'),
+          el('td', { class: r.changed ? 'after' : 'unchanged' }, r.after ?? '—'),
+        ),
+      ),
+    ),
+  )
+  if (!rows.length) $('reupdateDiff').append(el('tr', {}, el('td', { class: 'muted' }, 'No comparable fields.')))
+
+  $('reupdateSidebarCta').innerHTML = p.preview?.sidebarCtaHtml || '<p class="muted">No Sidebar CTA block in this Doc.</p>'
+  $('reupdateApplyBtn').disabled = Boolean(p.errors?.length)
+}
+
+$('reupdateApplyBtn').addEventListener('click', async () => {
+  if (!reupdateJob) return
+  busy($('reupdateApplyBtn'), true, 'Updating…')
+  $('reupdateError').textContent = ''
+  try {
+    await api(`/api/blog/${reupdateJob.id}/reupdate/apply`, { method: 'POST' })
+    closeReupdate()
+    loadHistory()
+  } catch (err) {
+    $('reupdateError').textContent = err.message
+  } finally {
+    busy($('reupdateApplyBtn'), false, 'Update Existing Blog')
+  }
+})
+
+// ── Delete ────────────────────────────────────────────────────────────────
+let deleteJob = null
+
+function openDelete(job) {
+  deleteJob = job
+  $('deleteError').textContent = ''
+  if (job.sanityDocumentId) {
+    // Deletes the Sanity document (server re-checks its identity first).
+    $('deleteTitle').textContent = 'Delete Blog'
+    $('deleteMessage').textContent = 'This will permanently delete the selected Sanity blog document. The original Google Doc will not be deleted.'
+    $('deleteFields').replaceChildren(
+      el('dt', {}, 'Title'), el('dd', {}, job.title),
+      el('dt', {}, 'Slug'), el('dd', {}, job.slug || '—'),
+      el('dt', {}, 'Sanity document ID'), el('dd', {}, el('code', {}, job.sanityDocumentId)),
+    )
+  } else {
+    // No Sanity document: only the publisher history entry is removed.
+    const failed = ['failed', 'invalid'].includes(job.status)
+    $('deleteTitle').textContent = failed ? 'Delete Failed Blog Entry?' : 'Delete Blog Entry?'
+    $('deleteMessage').textContent = `This will permanently remove this ${failed ? 'failed ' : ''}publishing entry and its associated temporary data from publisher history. Your original Google Doc will not be deleted.`
+    $('deleteFields').replaceChildren(
+      el('dt', {}, 'Title'), el('dd', {}, job.title),
+      el('dt', {}, 'Status'), el('dd', {}, STATUS_LABEL[job.status] || job.status),
+    )
+  }
+  busy($('deleteConfirmBtn'), false, 'Delete Permanently')
+  $('deleteDialog').showModal()
+}
+$('deleteCancelBtn').addEventListener('click', () => $('deleteDialog').close())
+
+$('deleteConfirmBtn').addEventListener('click', async () => {
+  if (!deleteJob) return
+  busy($('deleteConfirmBtn'), true, 'Deleting…')
+  $('deleteError').textContent = ''
+  try {
+    await api(`/api/blog/${deleteJob.id}/delete`, { method: 'POST' })
+    $('deleteDialog').close()
+    deleteJob = null
+    loadHistory()
+  } catch (err) {
+    $('deleteError').textContent = err.message
+  } finally {
+    busy($('deleteConfirmBtn'), false, 'Delete Permanently')
+  }
+})
+
+boot().catch((err) => {
+  $('missing').hidden = false
+  $('missing').textContent = `Cannot reach the publisher: ${err.message}`
+})

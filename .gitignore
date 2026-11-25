@@ -1,0 +1,10 @@
+# Secrets: never commit. On Render they are environment variables.
+.env
+.env.*
+!.env.example
+*service-account*.json
+*credentials*.json
+*.pem
+# Runtime history/log (on Render: the persistent disk, PUBLISHER_DATA_DIR)
+data/
+node_modules/

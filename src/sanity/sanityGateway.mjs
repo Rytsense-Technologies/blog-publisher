@@ -1,0 +1,178 @@
+/**
+ * All Sanity reads/writes for the publisher, using the official @sanity/client
+ * with the server-side write token.
+ *
+ * Publishing convention of this project: published documents have plain IDs
+ * (`post-global-<slug>`, `post-us-<slug>` — same as the migration scripts) and
+ * drafts live under `drafts.<id>`. Creating the plain ID publishes the post;
+ * `create()` fails with 409 if that ID already exists, so an existing post can
+ * never be overwritten.
+ */
+import { createClient } from '@sanity/client'
+import { PublisherError } from '../util/misc.mjs'
+
+export function postDocumentId(region, slug) {
+  const prefix = region === 'us' ? 'post-us' : 'post-global'
+  return `${prefix}-${String(slug).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-')}`.slice(0, 128)
+}
+
+export function createSanityGateway(settings, { client } = {}) {
+  if (!client) {
+    if (process.env.VITEST) throw new Error('Tests must inject a mocked Sanity client — never the real dataset.')
+    if (!settings.token) {
+      throw new PublisherError('Sanity write access is not configured. Set SANITY_WRITE_TOKEN in tools/blog-publisher/.env.', {
+        code: 'SANITY_NOT_CONFIGURED',
+        status: 503,
+      })
+    }
+    client = createClient({
+      projectId: settings.projectId,
+      dataset: settings.dataset,
+      apiVersion: settings.apiVersion,
+      token: settings.token,
+      useCdn: false,
+      perspective: 'raw',
+    })
+  }
+
+  const wrap = async (what, fn) => {
+    try {
+      return await fn()
+    } catch (err) {
+      if (err instanceof PublisherError) throw err
+      const status = err?.statusCode || err?.response?.statusCode
+      if (status === 401 || status === 403) {
+        throw new PublisherError(`Sanity refused ${what} (HTTP ${status}). The SANITY_WRITE_TOKEN needs Editor permission.`, { code: 'SANITY_AUTH', status: 502 })
+      }
+      throw new PublisherError(`Sanity ${what} failed: ${err?.message || 'unknown error'}`, { code: 'SANITY_ERROR', status: 502, recoverable: true })
+    }
+  }
+
+  const matchOne = async (kind, query, params, nameForError, listQuery) => {
+    const rows = await wrap(`${kind} lookup`, () => client.fetch(query, params))
+    if (rows.length === 1) return rows[0]
+    const all = await wrap(`${kind} list`, () => client.fetch(listQuery))
+    if (!rows.length) {
+      throw new PublisherError(`${kind} "${nameForError}" was not found in Sanity. Available: ${all.join(', ') || 'none'}.`, { code: `${kind.toUpperCase()}_NOT_FOUND` })
+    }
+    throw new PublisherError(`${kind} "${nameForError}" matches more than one ${kind.toLowerCase()} in Sanity. Use the exact name.`, { code: `${kind.toUpperCase()}_AMBIGUOUS` })
+  }
+
+  return {
+    async findAuthor(name) {
+      const n = String(name || '').trim()
+      return matchOne(
+        'Author',
+        `*[_type == "author" && !(_id in path("drafts.**")) && (lower(name) == lower($n) || lower(internalName) == lower($n) || slug.current == $s)]{ _id, name }`,
+        { n, s: n.toLowerCase().replace(/\s+/g, '-') },
+        n,
+        `*[_type == "author" && !(_id in path("drafts.**"))] | order(name asc).name`,
+      )
+    },
+
+    async findCategory(name) {
+      const n = String(name || '').trim()
+      return matchOne(
+        'Category',
+        `*[_type == "category" && !(_id in path("drafts.**")) && (lower(title) == lower($n) || slug.current == $s)]{ _id, title }`,
+        { n, s: n.toLowerCase().replace(/\s+/g, '-') },
+        n,
+        `*[_type == "category" && !(_id in path("drafts.**"))] | order(title asc).title`,
+      )
+    },
+
+    /** Tag by name, or null if not found (tags are optional — never Sanity-created on the fly). */
+    async findTagByName(name) {
+      const n = String(name || '').trim()
+      const rows = await wrap('Tag lookup', () =>
+        client.fetch(`*[_type == "tag" && !(_id in path("drafts.**")) && (lower(title) == lower($n) || slug.current == $s)]{ _id, title }`, {
+          n,
+          s: n.toLowerCase().replace(/\s+/g, '-'),
+        }),
+      )
+      return rows[0] || null
+    },
+
+    /** Published post _id for an internal link, or null. */
+    async findPostId(region, slug) {
+      return wrap('post lookup', () =>
+        client.fetch(`*[_type == "post" && region == $region && slug.current == $slug && !(_id in path("drafts.**"))][0]._id`, { region, slug }),
+      )
+    },
+
+    /** Any post (published or draft) already using this slug + region, or this document ID. */
+    async findConflicts(region, slug) {
+      const id = postDocumentId(region, slug)
+      return wrap('duplicate check', () =>
+        client.fetch(
+          `*[(_type == "post" && region == $region && slug.current == $slug) || _id in [$id, "drafts." + $id]]{ _id, title, _createdAt }`,
+          { region, slug, id },
+        ),
+      )
+    },
+
+    async uploadImage(buffer, { filename, contentType }) {
+      const asset = await wrap('image upload', () => client.assets.upload('image', buffer, { filename, contentType }))
+      return asset._id
+    },
+
+    /** Creates the published document. Throws DUPLICATE (not recoverable) if the ID exists. */
+    async createPost(doc) {
+      try {
+        return await client.create(doc)
+      } catch (err) {
+        const status = err?.statusCode || err?.response?.statusCode
+        if (status === 409) {
+          throw new PublisherError(`A post with ID ${doc._id} already exists in Sanity. Nothing was overwritten.`, { code: 'DUPLICATE', status: 409 })
+        }
+        return wrap('document creation', () => Promise.reject(err))
+      }
+    },
+
+    /** Reads the document back through the published perspective (what the website build sees). */
+    async getPublished(id) {
+      return wrap('publish check', () =>
+        client.fetch(`*[_id == $id && !(_id in path("drafts.**"))][0]{ _id, _createdAt, title, "slug": slug.current, region }`, { id }),
+      )
+    },
+
+    /** The complete document as stored — used for the Re-update diff/preview and identity checks before delete. Never a narrow projection. */
+    async getFullPost(id) {
+      return wrap('post fetch', () => client.fetch(`*[_id == $id][0]`, { id }))
+    },
+
+    /**
+     * Patches an already-published post with freshly re-imported content,
+     * touching ONLY the fields buildPostDocument manages (title, excerpt,
+     * images, body, category, tags, seo, author, articleType, inlineFaq,
+     * publishedAt, word/reading-time counts, templateVariant, sidebarCta).
+     * Every other field on the document — relatedPosts, pillarPost,
+     * coAuthors, reviewer, reviewedAt, closingCta, contactForm, additional
+     * categories, faqReferences, breadcrumbTrail, lastSubstantiveUpdate — is
+     * left exactly as it was: this is a `.patch().set()`, never a full
+     * replace. `_id`, `_type`, `slug` and `region` are identity and are
+     * never part of the patch, even if present on `doc`.
+     */
+    async updatePost(id, doc, { unset = [] } = {}) {
+      const { _id, _type, slug, region, ...patchFields } = doc
+      // `unset` is limited to fields the importer manages (currently templateVariant, for
+      // a Doc that switches back to "Template: Default"); identity fields are never unset.
+      const toUnset = unset.filter((f) => f === 'templateVariant' && !(f in patchFields))
+      return wrap('document update', () => {
+        let patch = client.patch(id).set(patchFields)
+        if (toUnset.length) patch = patch.unset(toUnset)
+        return patch.commit()
+      })
+    },
+
+    /**
+     * Deletes the exact document ID — the published document and its draft
+     * counterpart, if one exists. Deleting an ID that does not exist is a
+     * no-op (Sanity's delete mutation), not an error. Never touches any
+     * other document.
+     */
+    async deletePost(id) {
+      return wrap('document deletion', () => client.transaction().delete(id).delete(`drafts.${id}`).commit())
+    },
+  }
+}

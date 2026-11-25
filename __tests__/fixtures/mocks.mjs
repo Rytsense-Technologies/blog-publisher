@@ -1,0 +1,127 @@
+// In-memory stand-ins for Sanity, image download and HTTP. Nothing here touches a network or dataset.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { loadDocFormat } from '../../src/config.mjs'
+import { createJobStore } from '../../src/jobs/store.mjs'
+import { createPipeline } from '../../src/jobs/pipeline.mjs'
+import { PublisherError } from '../../src/util/misc.mjs'
+import { silentLogger } from '../../src/util/log.mjs'
+
+export const format = loadDocFormat()
+
+export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pichandi' }], categories = [{ _id: 'cat-rcm', title: 'RCM' }], posts = [] } = {}) {
+  const docs = [...posts]
+  const calls = { create: 0, upload: 0, update: 0, delete: 0 }
+  const s = {
+    docs,
+    calls,
+    failCreate: null,
+    failUpload: null,
+    failGetPublished: false,
+    failUpdate: null,
+    failDelete: null,
+    async findAuthor(name) {
+      const m = authors.filter((a) => a.name.toLowerCase() === name.toLowerCase())
+      if (m.length !== 1) throw new PublisherError(`Author "${name}" was not found in Sanity.`, { code: 'AUTHOR_NOT_FOUND' })
+      return m[0]
+    },
+    async findCategory(name) {
+      const m = categories.filter((c) => c.title.toLowerCase() === name.toLowerCase())
+      if (m.length !== 1) throw new PublisherError(`Category "${name}" was not found in Sanity.`, { code: 'CATEGORY_NOT_FOUND' })
+      return m[0]
+    },
+    async findPostId(region, slug) {
+      return docs.find((d) => d.region === region && d.slug?.current === slug && !d._id.startsWith('drafts.'))?._id || null
+    },
+    async findConflicts(region, slug) {
+      const id = `post-${region}-${slug}`
+      return docs.filter((d) => (d.region === region && d.slug?.current === slug) || d._id === id || d._id === `drafts.${id}`).map((d) => ({ _id: d._id, title: d.title, _createdAt: d._createdAt }))
+    },
+    async uploadImage(buf, { filename }) {
+      calls.upload++
+      if (s.failUpload) throw s.failUpload
+      return `image-${filename.replace(/\W/g, '')}-10x10-png`
+    },
+    async createPost(doc) {
+      calls.create++
+      if (s.failCreate) throw s.failCreate
+      if (docs.some((d) => d._id === doc._id)) throw new PublisherError(`A post with ID ${doc._id} already exists in Sanity. Nothing was overwritten.`, { code: 'DUPLICATE', status: 409 })
+      docs.push({ ...doc, _createdAt: new Date().toISOString() })
+      return doc
+    },
+    async getPublished(id) {
+      if (s.failGetPublished) throw new PublisherError('Sanity publish check failed', { recoverable: true })
+      const d = docs.find((x) => x._id === id)
+      return d ? { _id: d._id, title: d.title } : null
+    },
+    async getFullPost(id) {
+      const d = docs.find((x) => x._id === id)
+      return d ? JSON.parse(JSON.stringify(d)) : null
+    },
+    async updatePost(id, doc, { unset = [] } = {}) {
+      calls.update++
+      s.lastUpdate = { id, doc, unset }
+      if (s.failUpdate) throw s.failUpdate
+      const idx = docs.findIndex((d) => d._id === id)
+      if (idx < 0) throw new PublisherError(`No document with ID ${id} to update.`, { code: 'NOT_FOUND' })
+      const { _id, _type, slug, region, ...patchFields } = doc
+      docs[idx] = { ...docs[idx], ...patchFields }
+      for (const f of unset) if (f === 'templateVariant' && !(f in patchFields)) delete docs[idx][f]
+      return docs[idx]
+    },
+    async deletePost(id) {
+      calls.delete++
+      if (s.failDelete) throw s.failDelete
+      const before = docs.length
+      for (let i = docs.length - 1; i >= 0; i--) {
+        if (docs[i]._id === id || docs[i]._id === `drafts.${id}`) docs.splice(i, 1)
+      }
+      return { deleted: before !== docs.length }
+    },
+  }
+  return s
+}
+
+export const PNG = { buffer: Buffer.from('png'), mime: 'image/png', ext: 'png', width: 1200, height: 630, bytes: 3 }
+
+export function mockFetchImage(fail = {}) {
+  return async (url) => {
+    if (fail[url]) throw new PublisherError(fail[url], { code: 'IMAGE_HTTP' })
+    return { ...PNG, finalUrl: url }
+  }
+}
+
+/**
+ * fetch() stand-in for the website's "does this URL already exist?" check at import time.
+ * Set `fn.pageExists = true` to make the post URL answer 200. Every call is recorded so tests
+ * can prove publishing makes no website requests (no deploy, no live verification).
+ */
+export function mockFetch() {
+  const calls = []
+  const fn = async (url, opts = {}) => {
+    const u = String(url)
+    calls.push({ url: u, method: opts.method || 'GET' })
+    if (u.startsWith('https://rytsensetech.com/')) {
+      return fn.pageExists ? new Response('<html><body><h1>Existing page</h1></body></html>', { status: 200 }) : new Response('Not found', { status: 404 })
+    }
+    throw new Error(`Unexpected fetch ${u}`)
+  }
+  fn.calls = calls
+  fn.pageExists = false
+  return fn
+}
+
+export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchImage(), fetchImpl = mockFetch(), siteRoutes = null } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'))
+  const store = createJobStore(dir)
+  const docs = { current: docJson, async getDocument() { return docs.current } }
+  const config = { siteOrigin: 'https://rytsensetech.com' }
+  const pipeline = createPipeline({ docs, sanity, fetchImage, format, config, store, logger: silentLogger, siteOrigin: 'https://rytsensetech.com', fetchImpl, pollMs: 1, siteRoutes })
+  return { pipeline, store, sanity, docs, fetchImpl, config, dir }
+}
+
+/** A small, realistic Set of site paths for internal-link / CTA destination tests. */
+export function mockSiteRoutes(extra = []) {
+  return new Set(['/contact-us/', '/ai-voice-agent/', '/nemt/book-a-demo/', '/hvac/voice-ai-free-trial/', ...extra])
+}

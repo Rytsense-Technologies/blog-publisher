@@ -1,0 +1,39 @@
+{
+  "$comment": "Predefined CTAs for the [CTA:NAME] / [CTA:NAME:param] marker (Format C). See DOC-FORMAT.md § CTAs. Destinations are validated against the real site sitemap at import time just like any other link.",
+  "CONTACT": {
+    "heading": "Ready to talk to us?",
+    "subtitle": "Tell us about your project and we'll get back to you within a business day.",
+    "buttonText": "Contact Us",
+    "buttonHref": "/contact-us/"
+  },
+  "DEMO": {
+    "requiresParam": true,
+    "paramLabel": "a region/vertical key",
+    "paramError": "DEMO requires a target, e.g. [CTA:DEMO:nemt]. The site has no single universal demo page. Known keys: {keys}.",
+    "variants": {
+      "nemt": {
+        "heading": "See the NEMT platform in action",
+        "subtitle": "Book a live walkthrough with our team.",
+        "buttonText": "Book a Demo",
+        "buttonHref": "/nemt/book-a-demo/"
+      },
+      "hvac": {
+        "heading": "Try the HVAC voice AI free",
+        "subtitle": "Start a free trial, no credit card required.",
+        "buttonText": "Start Free Trial",
+        "buttonHref": "/hvac/voice-ai-free-trial/"
+      }
+    }
+  },
+  "PRODUCT": {
+    "requiresParam": true,
+    "paramLabel": "a page slug",
+    "paramError": "PRODUCT requires a page slug, e.g. [CTA:PRODUCT:ai-voice-agent]. The slug becomes /<slug>/ and is checked against the real site like any other link.",
+    "template": {
+      "heading": "Discover Rytsense {param}",
+      "subtitle": "",
+      "buttonText": "Learn More",
+      "buttonHrefTemplate": "/{param}/"
+    }
+  }
+}

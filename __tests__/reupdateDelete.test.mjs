@@ -1,0 +1,311 @@
+import { describe, it, expect } from 'vitest'
+import { doc, para, h, link as rawLink } from './fixtures/docs.mjs'
+import { setup, mockSiteRoutes } from './fixtures/mocks.mjs'
+
+const DOC_URL = 'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit'
+
+const HEADER = [
+  para('Title: Original Title'),
+  para('Slug: reupdate-test-post'),
+  para('Region: Global'),
+  para('SEO Title: Original SEO Title | Rytsense'),
+  para('SEO Description: A description long enough to pass the 110-160 character SEO guidance check for these scenario tests, padded out.'),
+  para('Author: Ramkumar Pichandi'),
+  para('Category: RCM'),
+  para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+  para('Banner Image Alt: A banner'),
+  para('Content'),
+]
+
+function baseDoc({ title = 'Original Title', seoDescription = 'A description long enough to pass the 110-160 character SEO guidance check for these scenario tests, padded out.', body, revisionId = 'rev-1' } = {}) {
+  const header = [
+    para(`Title: ${title}`),
+    para('Slug: reupdate-test-post'),
+    para('Region: Global'),
+    para('SEO Title: Original SEO Title | Rytsense'),
+    para(`SEO Description: ${seoDescription}`),
+    para('Author: Ramkumar Pichandi'),
+    para('Category: RCM'),
+    para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+    para('Banner Image Alt: A banner'),
+    para('Content'),
+  ]
+  return doc(
+    [
+      ...header,
+      h(2, 'Section one'),
+      ...(body || [para('Original paragraph content.')]),
+      para('[CTA_START]'),
+      para('HEADING: Explore more'),
+      para('BUTTON: Learn More'),
+      para('URL: /ai-voice-agent/'),
+      para('[CTA_END]'),
+      para('[SIDEBAR_CTA_START]'),
+      para('HEADING: Ready to talk?'),
+      para('BUTTON: Discuss Your AI Project'),
+      para('URL: /contact-us/'),
+      para('[SIDEBAR_CTA_END]'),
+    ],
+    { revisionId },
+  )
+}
+
+/** Imports + publishes the base doc, returning { t, job } with job.sanityDocumentId set. */
+async function publishedSetup() {
+  const t = setup({ docJson: baseDoc(), siteRoutes: mockSiteRoutes() })
+  const imported = await t.pipeline.importDoc(DOC_URL, 'ram')
+  expect(imported.status).toBe('ready')
+  const { done } = t.pipeline.publish(imported.id, 'ram')
+  await done
+  const job = t.store.get(imported.id)
+  expect(job.status).toBe('sanity_published')
+  expect(job.sanityDocumentId).toBe('post-global-reupdate-test-post')
+  return { t, job }
+}
+
+describe('Re-update — fetching latest content', () => {
+  it('fetches the Doc, detects content differences, and stores a pendingUpdate without touching Sanity', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', seoDescription: 'An updated description long enough to pass the 110-160 character SEO guidance check, padded out nicely for this test.', revisionId: 'rev-2' })
+
+    const updated = await t.pipeline.fetchForReupdate(job.id, 'ram')
+    expect(updated.pendingUpdate).toBeTruthy()
+    expect(updated.pendingUpdate.errors).toEqual([])
+    const titleRow = updated.pendingUpdate.diff.rows.find((r) => r.field === 'title')
+    expect(titleRow).toMatchObject({ before: 'Original Title', after: 'Updated Title', changed: true })
+    expect(updated.pendingUpdate.diff.changedCount).toBeGreaterThan(0)
+
+    // Nothing written to Sanity yet.
+    expect(t.sanity.calls.update).toBe(0)
+    const stillOriginal = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+    expect(stillOriginal.title).toBe('Original Title')
+  })
+
+  it('blocks when the re-imported Doc fails validation', async () => {
+    const { t, job } = await publishedSetup()
+    // Drop the required SEO Description, making the re-import invalid.
+    t.docs.current = doc([
+      para('Title: Updated Title'),
+      para('Slug: reupdate-test-post'),
+      para('Region: Global'),
+      para('SEO Title: Original SEO Title | Rytsense'),
+      para('Author: Ramkumar Pichandi'),
+      para('Category: RCM'),
+      para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+      para('Banner Image Alt: A banner'),
+      para('Content'),
+      h(2, 'Section'),
+      para('Some content.'),
+    ])
+    const updated = await t.pipeline.fetchForReupdate(job.id, 'ram')
+    expect(updated.pendingUpdate.errors.length).toBeGreaterThan(0)
+    expect(updated.pendingUpdate.errors.join(' ')).toMatch(/SEO Description/)
+  })
+
+  it('detects and reports a slug change instead of silently applying it', async () => {
+    const { t, job } = await publishedSetup()
+    // Change the slug in the Doc.
+    const changedSlugDoc = doc([
+      para('Title: Original Title'),
+      para('Slug: a-totally-different-slug'),
+      para('Region: Global'),
+      para('SEO Title: Original SEO Title | Rytsense'),
+      para('SEO Description: A description long enough to pass the 110-160 character SEO guidance check for these scenario tests, padded out.'),
+      para('Author: Ramkumar Pichandi'),
+      para('Category: RCM'),
+      para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+      para('Banner Image Alt: A banner'),
+      para('Content'),
+      h(2, 'Section'),
+      para('Some content.'),
+    ])
+    t.docs.current = changedSlugDoc
+    const updated = await t.pipeline.fetchForReupdate(job.id, 'ram')
+    expect(updated.pendingUpdate.errors.join(' ')).toMatch(/Slug.*no longer matches/)
+  })
+
+  it('refuses a second concurrent fetch for the same blog', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    const p1 = t.pipeline.fetchForReupdate(job.id, 'ram')
+    await expect(t.pipeline.fetchForReupdate(job.id, 'ram')).rejects.toThrow(/busy/i)
+    await p1
+  })
+})
+
+describe('Re-update — applying the update', () => {
+  it('updates the existing Sanity document in place: same _id, new content, no duplicate created', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+
+    const before = t.sanity.docs.length
+    const updated = await t.pipeline.applyReupdate(job.id, 'ram')
+    expect(t.sanity.docs.length).toBe(before) // no duplicate document
+    expect(t.sanity.calls.update).toBe(1)
+    expect(t.sanity.calls.create).toBe(1) // only the original publish created one
+
+    const doc = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+    expect(doc.title).toBe('Updated Title')
+    expect(updated.pendingUpdate).toBeNull()
+    expect(updated.lastUpdatedAt).toBeTruthy()
+    expect(updated.updateHistory).toHaveLength(1)
+    expect(updated.updateHistory[0]).toMatchObject({ by: 'ram', status: 'applied' })
+  })
+
+  it('preserves the exact Sanity document identity (_id, slug, region)', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    await t.pipeline.applyReupdate(job.id, 'ram')
+    const doc = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+    expect(doc._id).toBe('post-global-reupdate-test-post')
+    expect(doc.slug.current).toBe('reupdate-test-post')
+    expect(doc.region).toBe('global')
+  })
+
+  it('preserves native Google Docs hyperlinks and all CTA types through the update', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({
+      title: 'Updated Title',
+      revisionId: 'rev-2',
+      body: [para(['See our ', rawLink('AI Voice Agent', 'https://rytsensetech.com/ai-voice-agent/'), ' page.'])],
+    })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    await t.pipeline.applyReupdate(job.id, 'ram')
+    const doc = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+
+    const linkedBlock = doc.body.find((b) => b._type === 'block' && b.children?.some((c) => c.text === 'AI Voice Agent'))
+    expect(linkedBlock).toBeTruthy()
+    const span = linkedBlock.children.find((c) => c.text === 'AI Voice Agent')
+    const def = linkedBlock.markDefs.find((d) => d._key === span.marks[0])
+    expect(def).toMatchObject({ _type: 'link', href: 'https://rytsensetech.com/ai-voice-agent/' })
+
+    expect(doc.body.filter((b) => b._type === 'cta')).toHaveLength(1)
+    expect(doc.body.find((b) => b._type === 'cta')).toMatchObject({ title: 'Explore more', buttonHref: '/ai-voice-agent/' })
+    expect(doc.sidebarCta).toMatchObject({ heading: 'Ready to talk?', buttonHref: '/contact-us/' })
+  })
+
+  it('does not silently discard existing Sanity fields the importer does not manage', async () => {
+    const { t, job } = await publishedSetup()
+    // Simulate an editor-only field set directly in Sanity Studio.
+    const idx = t.sanity.docs.findIndex((d) => d._id === 'post-global-reupdate-test-post')
+    t.sanity.docs[idx] = {
+      ...t.sanity.docs[idx],
+      relatedPosts: [{ _type: 'reference', _ref: 'post-global-some-other-post', _key: 'k1' }],
+      coAuthors: [{ _type: 'reference', _ref: 'author-someone-else', _key: 'k2' }],
+    }
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    await t.pipeline.applyReupdate(job.id, 'ram')
+    const doc = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+    expect(doc.relatedPosts).toEqual([{ _type: 'reference', _ref: 'post-global-some-other-post', _key: 'k1' }])
+    expect(doc.coAuthors).toEqual([{ _type: 'reference', _ref: 'author-someone-else', _key: 'k2' }])
+    expect(doc.title).toBe('Updated Title') // managed field still updates
+  })
+
+  it('refuses to apply without fetching first', async () => {
+    const { t, job } = await publishedSetup()
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/fetch the latest content first/i)
+  })
+
+  it('refuses to apply when the pending fetch has validation errors', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = doc([
+      para('Title: Updated Title'),
+      para('Slug: reupdate-test-post'),
+      para('Region: Global'),
+      para('SEO Title: Original SEO Title | Rytsense'),
+      para('Author: Ramkumar Pichandi'),
+      para('Category: RCM'),
+      para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+      para('Banner Image Alt: A banner'),
+      para('Content'),
+      h(2, 'Section'),
+      para('Some content.'),
+    ])
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/fix the problems/i)
+    expect(t.sanity.calls.update).toBe(0)
+  })
+
+  it('refuses to apply if the Doc changed again after the fetch (stale apply)', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    t.docs.current = baseDoc({ title: 'Yet Another Title', revisionId: 'rev-3' })
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/edited after you fetched/i)
+    expect(t.sanity.calls.update).toBe(0)
+  })
+
+  it('handles a failed update and records it in history without crashing', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = baseDoc({ title: 'Updated Title', revisionId: 'rev-2' })
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    t.sanity.failUpdate = Object.assign(new Error('Sanity is down'), { code: 'SANITY_ERROR' })
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/Sanity is down/)
+    const after = t.store.get(job.id)
+    expect(after.updateHistory.at(-1)).toMatchObject({ status: 'failed' })
+  })
+})
+
+describe('Delete', () => {
+  it('requires a final explicit confirmation action (a direct call) and deletes only the exact selected document', async () => {
+    const { t, job } = await publishedSetup()
+    const otherDoc = { _id: 'post-global-some-other-post', _type: 'post', title: 'Unrelated post', region: 'global', slug: { current: 'some-other-post' } }
+    t.sanity.docs.push(otherDoc)
+
+    const updated = await t.pipeline.deletePost(job.id, 'ram')
+    expect(updated.status).toBe('deleted')
+    expect(updated.sanityDocumentId).toBeNull()
+    expect(updated.deletedAt).toBeTruthy()
+    expect(updated.deletedBy).toBe('ram')
+
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeUndefined()
+    // The unrelated document is untouched.
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-some-other-post')).toEqual(otherDoc)
+  })
+
+  it('never deletes the original Google Doc (no delete capability is ever called on the docs client)', async () => {
+    const { t, job } = await publishedSetup()
+    const originalDoc = t.docs.current
+    await t.pipeline.deletePost(job.id, 'ram')
+    expect(t.docs.current).toBe(originalDoc) // untouched
+  })
+
+  it('refuses to delete based on a mismatched identity (slug/region drifted from the history record)', async () => {
+    const { t, job } = await publishedSetup()
+    const idx = t.sanity.docs.findIndex((d) => d._id === 'post-global-reupdate-test-post')
+    t.sanity.docs[idx] = { ...t.sanity.docs[idx], slug: { current: 'a-completely-different-slug' } }
+    await expect(t.pipeline.deletePost(job.id, 'ram')).rejects.toThrow(/no longer matches/i)
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+  })
+
+  it('displays an error if deletion fails, and the history entry stays intact', async () => {
+    const { t, job } = await publishedSetup()
+    t.sanity.failDelete = Object.assign(new Error('Sanity refused the delete'), { code: 'SANITY_ERROR' })
+    await expect(t.pipeline.deletePost(job.id, 'ram')).rejects.toThrow(/Sanity refused the delete/)
+    const after = t.store.get(job.id)
+    expect(after.status).toBe('sanity_published') // unchanged — delete did not partially apply
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+  })
+
+  it('refuses re-update for a job that was never published', async () => {
+    const t = setup({ docJson: baseDoc(), siteRoutes: mockSiteRoutes() })
+    const imported = await t.pipeline.importDoc(DOC_URL, 'ram')
+    await expect(t.pipeline.fetchForReupdate(imported.id, 'ram')).rejects.toThrow(/not been published yet/i)
+  })
+})
+
+describe('Existing publishing functionality keeps working alongside the new actions', () => {
+  it('a fresh import + publish still works end to end', async () => {
+    const t = setup({ docJson: baseDoc({ title: 'A brand new post' }), siteRoutes: mockSiteRoutes() })
+    const imported = await t.pipeline.importDoc(DOC_URL, 'ram')
+    expect(imported.status).toBe('ready')
+    const { done } = t.pipeline.publish(imported.id, 'ram')
+    await done
+    const job = t.store.get(imported.id)
+    expect(job.status).toBe('sanity_published')
+    expect(t.sanity.docs.find((d) => d._id === job.sanityDocumentId)).toBeTruthy()
+  })
+})

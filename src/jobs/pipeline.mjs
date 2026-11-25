@@ -1,0 +1,550 @@
+/**
+ * Import → preview → publish to Sanity. The publisher does not deploy the website.
+ *
+ * Statuses: importing · ready (previewed, publishable) · invalid (has errors) ·
+ * publishing · sanity_published (published document confirmed in Sanity) ·
+ * failed (stopped; safe to retry unless it was a duplicate).
+ *
+ * Idempotency: the Sanity _id is deterministic (post-<region>-<slug>) and created
+ * with create() (never createOrReplace), a per-job lock stops double clicks, and a
+ * job that already created its document only re-confirms it on retry.
+ */
+import { extractDocumentId, canonicalDocUrl } from '../google/docUrl.mjs'
+import { extractElements } from '../parse/extract.mjs'
+import { parseBlogDocument } from '../parse/blogDoc.mjs'
+import { normalizeMeta, postUrl } from '../parse/meta.mjs'
+import { validateDraft } from '../validate.mjs'
+import { collectHrefs, buildLinkMap, toPortableText } from '../convert/portableText.mjs'
+import { listImages, probeImages, processImages } from '../images/imageProcessor.mjs'
+import { buildPostDocument } from '../sanity/buildPost.mjs'
+import { postDocumentId } from '../sanity/sanityGateway.mjs'
+import { diffPost } from '../sanity/diffPost.mjs'
+import { checkExistingPage } from '../siteCheck.mjs'
+import { renderPreviewHtml, renderFaqHtml, renderSidebarCtaHtml } from '../preview.mjs'
+import { PublisherError } from '../util/misc.mjs'
+
+/**
+ * Parses and checks a fetched Google Doc. Never writes anything.
+ * deps: { format, siteOrigin, sanity, fetchImage, fetchImpl }
+ */
+export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
+  const { format } = deps
+  const extracted = extractElements(docJson)
+  const parts = parseBlogDocument(extracted, format)
+  const norm = normalizeMeta(parts, format)
+  const fields = norm.fields
+  const check = validateDraft(fields, parts, format)
+  const errors = [...parts.errors, ...norm.errors, ...check.errors]
+  const warnings = [...parts.warnings, ...norm.warnings, ...check.warnings]
+
+  // References (author, category) and duplicates — Sanity is the source of truth.
+  let authorId = null
+  let categoryId = null
+  let conflicts = []
+  const settle = async (fn) => {
+    try {
+      return await fn()
+    } catch (err) {
+      if (err instanceof PublisherError && !err.recoverable) errors.push(err.message)
+      else throw err
+      return null
+    }
+  }
+  if (fields.authorName) authorId = (await settle(() => deps.sanity.findAuthor(fields.authorName)))?._id || null
+  if (fields.categoryName) categoryId = (await settle(() => deps.sanity.findCategory(fields.categoryName)))?._id || null
+  if (fields.slug && fields.region) conflicts = (await deps.sanity.findConflicts(fields.region, fields.slug)) || []
+
+  // Tags are optional and never block publishing — an unmatched name is a warning, not an error.
+  const tagIds = []
+  for (const name of fields.tagNames || []) {
+    const tag = deps.sanity.findTagByName ? await deps.sanity.findTagByName(name) : null
+    if (tag) tagIds.push(tag._id)
+    else warnings.push(`Tag "${name}" was not found in Sanity and was skipped. Create it in the Studio first, or fix the spelling.`)
+  }
+
+  const blogUrl = fields.slug && fields.region ? postUrl(deps.siteOrigin, fields.region, fields.slug) : null
+
+  const links = await buildLinkMap(collectHrefs(parts), format, (region, slug) => deps.sanity.findPostId(region, slug), (await deps.siteRoutes) || null) // Set, or a Promise of one (live sitemaps)
+  errors.push(...links.errors)
+
+  // Internal-link quality checks (never block publishing — author awareness only).
+  const siteLinkCount = [...links.map.values()].filter((d) => d._type === 'internalLink' || d._type === 'link').length
+  const linkLimit = format.internalLinkLimit || 15
+  if (siteLinkCount > linkLimit) warnings.push(`This post has ${siteLinkCount} internal/external links, more than the usual ${linkLimit}. Consider trimming.`)
+  const destCounts = new Map()
+  for (const [href, d] of links.map) {
+    if (d._type !== 'internalLink' && d._type !== 'link') continue
+    const key = d._type === 'internalLink' ? d.reference._ref : d.href
+    destCounts.set(key, (destCounts.get(key) || 0) + 1)
+  }
+  for (const [dest, count] of destCounts) {
+    if (count > 2) warnings.push(`The same destination (${dest}) is linked ${count} times in this post. Make sure each link adds value rather than repeating the same one.`)
+  }
+
+  const ctaCount = parts.body.filter((n) => n.type === 'cta').length
+
+  let imageReport = []
+  const imageItems = listImages(parts, fields)
+  if (probe) {
+    imageReport = (await probeImages(imageItems, { fetchImage: deps.fetchImage })).map((r) => ({
+      label: r.item.label,
+      url: r.item.embedded ? '(embedded in Google Doc)' : r.item.url,
+      previewUrl: r.item.url,
+      alt: r.item.alt,
+      ok: r.ok,
+      error: r.error,
+      width: r.width,
+      height: r.height,
+      bytes: r.bytes,
+    }))
+    errors.push(...imageReport.filter((r) => !r.ok).map((r) => r.error))
+  }
+
+  // Preview conversion: images shown from their source URL.
+  const previewImages = new Map(imageItems.filter((i) => i.role === 'body').map((i) => [i.node, { kind: 'external', url: i.url }]))
+  const pt = toPortableText(parts, { linkMap: links.map, images: previewImages })
+  warnings.push(...pt.warnings)
+
+  return {
+    parts,
+    fields,
+    authorId,
+    categoryId,
+    tagIds,
+    conflicts,
+    blogUrl,
+    linkMap: links.map,
+    imageItems,
+    imageReport,
+    errors: [...new Set(errors)],
+    warnings: [...new Set(warnings)],
+    preview: {
+      fields,
+      blogUrl,
+      sanityDocumentId: fields.slug && fields.region ? postDocumentId(fields.region, fields.slug) : null,
+      template: {
+        value: fields.templateVariant,
+        label: fields.templateVariant ? format.templateLabels?.[fields.templateVariant] || fields.templateVariant : null,
+        fromDoc: fields.templateFromDoc,
+      },
+      bodyHtml: renderPreviewHtml(pt.body),
+      faqHtml: renderFaqHtml(pt.inlineFaq),
+      faqCount: pt.inlineFaq.length,
+      sidebarCtaHtml: renderSidebarCtaHtml(parts.sidebarCta),
+      hasSidebarCta: Boolean(parts.sidebarCta),
+      images: imageReport,
+      wordCount: check.wordCount,
+      links: [...links.map.entries()].map(([href, d]) => ({ href, type: d._type, ...(d._type === 'link' ? { noFollow: d.noFollow, openInNewTab: d.openInNewTab } : { ref: d.reference._ref }) })),
+      ctas: pt.body.map((b, i) => (b._type === 'cta' ? { position: i, title: b.title, buttonText: b.buttonText, buttonHref: b.buttonHref } : null)).filter(Boolean),
+      ctaCount,
+    },
+  }
+}
+
+export function createPipeline(deps) {
+  const { store, logger, config } = deps
+  const locks = new Set()
+
+  async function fetchDoc(documentId) {
+    return deps.docs.getDocument(documentId)
+  }
+
+  /** Runs fetch → extract → validate and stores the preview on the job. */
+  async function runAnalysis(job) {
+    store.stage(job.id, 'fetch', 'running')
+    let docJson
+    try {
+      docJson = await fetchDoc(job.documentId)
+    } catch (err) {
+      store.stage(job.id, 'fetch', 'failed', err.message)
+      throw err
+    }
+    store.stage(job.id, 'fetch', 'done', docJson.title || '')
+    store.stage(job.id, 'extract', 'running')
+    store.stage(job.id, 'validate', 'running')
+    let a
+    try {
+      a = await analyzeDocument(docJson, deps)
+    } catch (err) {
+      store.stage(job.id, 'extract', 'failed', err.message)
+      store.stage(job.id, 'validate', 'pending')
+      throw err
+    }
+    store.stage(job.id, 'extract', 'done', `${a.parts.body.length} blocks, ${a.parts.faqs.length} FAQs`)
+
+    if (a.conflicts.length) {
+      a.errors.unshift(
+        `A post already uses this URL (${a.blogUrl}) in Sanity: ${a.conflicts.map((c) => `${c._id}${c.title ? ` "${c.title}"` : ''}`).join(', ')}. Change the slug — existing posts are never overwritten.`,
+      )
+    }
+    // A page that already exists on the website (e.g. a non-Sanity legacy post) must not be shadowed.
+    if (a.blogUrl && !a.conflicts.length) {
+      if (await checkExistingPage(a.blogUrl, { fetchImpl: deps.fetchImpl })) a.errors.unshift(`${a.blogUrl} already exists on the website. Choose another slug.`)
+    }
+    store.stage(job.id, 'validate', a.errors.length ? 'failed' : 'done', a.errors.length ? `${a.errors.length} problem(s)` : `${a.warnings.length} warning(s)`)
+    store.update(job.id, {
+      revisionId: docJson.revisionId || null,
+      documentTitle: docJson.title || '',
+      title: a.fields.title,
+      slug: a.fields.slug,
+      region: a.fields.region,
+      blogUrl: a.blogUrl,
+      preview: a.preview,
+      errors: a.errors,
+      warnings: a.warnings,
+      status: a.errors.length ? 'invalid' : 'ready',
+    })
+    return a
+  }
+
+  async function importDoc(rawUrl, user) {
+    const documentId = extractDocumentId(rawUrl)
+    const job = store.create({ docUrl: canonicalDocUrl(documentId), documentId, createdBy: user })
+    logger.info('import', { job: job.id, documentId, user })
+    try {
+      await runAnalysis(job)
+    } catch (err) {
+      store.update(job.id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+    }
+    return store.get(job.id)
+  }
+
+  /** Re-reads the Google Doc and refreshes the preview (after the writer fixed something). */
+  async function revalidate(id) {
+    const job = store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (job.sanityDocumentId) throw new PublisherError('This post is already in Sanity; edit it in the Studio instead.', { code: 'ALREADY_PUBLISHED', status: 409 })
+    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
+    for (const k of Object.keys(job.stages)) store.stage(id, k, 'pending')
+    try {
+      await runAnalysis(job)
+      store.update(id, { lastError: null })
+    } catch (err) {
+      store.update(id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+    }
+    return store.get(id)
+  }
+
+  async function runPublish(id, user) {
+    let job = store.get(id)
+    const fail = (stage, err) => {
+      store.stage(id, stage, 'failed', err.message)
+      store.update(id, {
+        status: 'failed',
+        lastError: { message: err.message, code: err.code || 'ERROR', recoverable: err.code !== 'DUPLICATE', stage },
+      })
+      logger.warn('publish failed', { job: id, stage, error: err.message })
+    }
+
+    // 1. Fresh copy of the document; it must be the version that was previewed.
+    store.stage(id, 'fetch', 'running')
+    let docJson
+    try {
+      docJson = await fetchDoc(job.documentId)
+    } catch (err) {
+      return fail('fetch', err)
+    }
+    if (job.revisionId && docJson.revisionId && docJson.revisionId !== job.revisionId) {
+      return fail('fetch', new PublisherError('The Google Doc was edited after the preview. Click "Re-validate" to refresh the preview, check it, then publish.', { code: 'DOC_CHANGED' }))
+    }
+    store.stage(id, 'fetch', 'done')
+
+    // 2–3. Extract + validate again (images are fully processed in step 4).
+    store.stage(id, 'extract', 'running')
+    let a
+    try {
+      a = await analyzeDocument(docJson, deps, { probe: false })
+    } catch (err) {
+      return fail('extract', err)
+    }
+    store.stage(id, 'extract', 'done')
+    store.stage(id, 'validate', 'running')
+    const docId = postDocumentId(a.fields.region, a.fields.slug)
+    let adopt = null
+    if (a.conflicts.length) {
+      // Crash recovery: this job started creating exactly this document and died before recording it.
+      const started = job.createAttemptAt ? new Date(job.createAttemptAt).getTime() : 0
+      const mine = a.conflicts.length === 1 && a.conflicts[0]._id === docId && started && new Date(a.conflicts[0]._createdAt).getTime() >= started - 60000 && a.conflicts[0].title === a.fields.title
+      if (mine) adopt = a.conflicts[0]
+      else a.errors.unshift(`A post already uses ${a.blogUrl} in Sanity (${a.conflicts.map((c) => c._id).join(', ')}). Nothing was overwritten.`)
+    }
+    if (a.errors.length) {
+      store.update(id, { errors: a.errors, warnings: a.warnings })
+      return fail('validate', new PublisherError(a.errors[0], { code: a.conflicts.length ? 'DUPLICATE' : 'INVALID' }))
+    }
+    store.stage(id, 'validate', 'done')
+
+    if (!adopt) {
+      // 4. Images
+      store.stage(id, 'images', 'running')
+      const imgs = await processImages(a.imageItems, {
+        fetchImage: deps.fetchImage,
+        uploadImage: (buf, o) => deps.sanity.uploadImage(buf, o),
+        format: deps.format,
+        onProgress: (m) => store.stage(id, 'images', 'running', m),
+      })
+      if (imgs.errors.length) return fail('images', new PublisherError(imgs.errors.join(' · '), { code: 'IMAGE_FAILED', recoverable: true }))
+      store.stage(id, 'images', 'done', `${a.imageItems.length} image(s)`)
+
+      // 5. Portable Text
+      store.stage(id, 'convert', 'running')
+      const pt = toPortableText(a.parts, { linkMap: a.linkMap, images: imgs.bodyImages })
+      if (pt.errors.length) return fail('convert', new PublisherError(pt.errors.join(' · '), { code: 'CONVERT_FAILED' }))
+      store.stage(id, 'convert', 'done', `${pt.body.length} blocks`)
+
+      // 6. Create (published ID → published document)
+      store.stage(id, 'create', 'running')
+      const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
+      store.update(id, { createAttemptAt: new Date().toISOString() })
+      try {
+        await deps.sanity.createPost(doc)
+      } catch (err) {
+        return fail('create', err)
+      }
+      store.stage(id, 'create', 'done', doc._id)
+    } else {
+      for (const k of ['images', 'convert']) store.stage(id, k, 'skipped', 'Already done by an earlier attempt')
+      store.stage(id, 'create', 'done', `${docId} (recovered from an earlier attempt)`)
+    }
+
+    // 7. Confirm it is visible to the published perspective (what the website build reads).
+    store.stage(id, 'publish', 'running')
+    let published = null
+    try {
+      published = await deps.sanity.getPublished(docId)
+    } catch (err) {
+      // The document exists; only the read-back failed. Record the ID so a retry never re-creates it.
+      store.update(id, { sanityDocumentId: docId })
+      return fail('publish', err)
+    }
+    if (!published) {
+      store.update(id, { sanityDocumentId: docId })
+      return fail('publish', new PublisherError('Sanity accepted the document but it is not readable as published yet. Retry in a minute.', { code: 'PUBLISH_CHECK', recoverable: true }))
+    }
+    store.stage(id, 'publish', 'done', 'Published in Sanity')
+    job = store.update(id, {
+      sanityDocumentId: docId,
+      title: a.fields.title,
+      slug: a.fields.slug,
+      region: a.fields.region,
+      blogUrl: a.blogUrl,
+      publishedAt: new Date().toISOString(),
+      publishedBy: user,
+      status: 'sanity_published',
+      lastError: null,
+    })
+    logger.info('sanity published', { job: id, docId, user })
+  }
+
+  /** Starts publishing in the background. Returns the job immediately (202). */
+  function publish(id, user) {
+    const job = store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (locks.has(id) || job.status === 'publishing') throw new PublisherError('Publishing is already running for this blog.', { code: 'BUSY', status: 409 })
+    if (job.status === 'sanity_published' || (job.sanityDocumentId && job.stages.publish.state === 'done')) {
+      throw new PublisherError('This blog is already published in Sanity. Edit it in Sanity Studio.', { code: 'ALREADY_PUBLISHED', status: 409 })
+    }
+    if (job.status === 'invalid') throw new PublisherError('Fix the problems listed in the preview, then click Re-validate.', { code: 'INVALID', status: 422 })
+    if (job.status === 'failed' && job.lastError && !job.lastError.recoverable) {
+      throw new PublisherError(`This job cannot be retried: ${job.lastError.message}`, { code: 'NOT_RECOVERABLE', status: 409 })
+    }
+    if (!['ready', 'failed'].includes(job.status)) throw new PublisherError(`Cannot publish a job in status "${job.status}".`, { code: 'BAD_STATE', status: 409 })
+
+    locks.add(id)
+    for (const k of Object.keys(job.stages)) if (!(job.sanityDocumentId && ['create'].includes(k))) store.stage(id, k, 'pending')
+    store.update(id, { status: 'publishing', lastError: null })
+    const run = job.sanityDocumentId
+      ? (async () => {
+          // Document already exists from an earlier attempt: confirm it, never create it again.
+          const published = await deps.sanity.getPublished(job.sanityDocumentId).catch(() => null)
+          if (!published) {
+            store.update(id, { status: 'failed', lastError: { message: 'The Sanity document is still not readable as published.', code: 'PUBLISH_CHECK', recoverable: true, stage: 'publish' } })
+            return
+          }
+          for (const k of ['fetch', 'extract', 'validate', 'images', 'convert', 'create']) store.stage(id, k, 'skipped', 'Done by an earlier attempt')
+          store.stage(id, 'publish', 'done', 'Published in Sanity')
+          store.update(id, { status: 'sanity_published', publishedAt: job.publishedAt || new Date().toISOString(), lastError: null })
+        })()
+      : runPublish(id, user)
+    const done = run
+      .catch((err) => {
+        logger.error('publish crashed', { job: id, error: err.message })
+        store.update(id, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
+      })
+      .finally(() => locks.delete(id))
+    return { job: store.get(id), done }
+  }
+
+  /**
+   * Re-update, step 1: re-fetches the Doc for an already-published blog,
+   * runs it through the same analyse pipeline as Import, and stores the
+   * result as `pendingUpdate` on the job — a diff against the live Sanity
+   * document plus a preview, for review. Writes nothing to Sanity.
+   */
+  async function fetchForReupdate(id, user) {
+    const job = store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (!job.sanityDocumentId) throw new PublisherError('This blog has not been published yet; use Import/Publish instead.', { code: 'NOT_PUBLISHED', status: 409 })
+    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
+    locks.add(id)
+    try {
+      const existing = await deps.sanity.getFullPost(job.sanityDocumentId)
+      if (!existing) throw new PublisherError('The Sanity document could not be found. It may have been deleted.', { code: 'NOT_FOUND', status: 404 })
+      const docJson = await fetchDoc(job.documentId)
+      const a = await analyzeDocument(docJson, deps)
+      const errors = [...a.errors]
+      if (a.fields.slug && a.fields.slug !== job.slug) {
+        errors.unshift(
+          `The Doc's Slug ("${a.fields.slug}") no longer matches the published slug ("${job.slug}"). Re-update never changes the slug or URL — fix the Slug line in the Doc back to "${job.slug}", or change the slug directly in Sanity Studio instead.`,
+        )
+      }
+      if (a.fields.region && a.fields.region !== job.region) {
+        errors.unshift(`The Doc's Region ("${a.fields.region}") no longer matches the published region ("${job.region}"). Re-update never changes the region.`)
+      }
+      const diff = diffPost(existing, a)
+      return store.update(id, {
+        pendingUpdate: {
+          fetchedAt: new Date().toISOString(),
+          fetchedBy: user,
+          revisionId: docJson.revisionId || null,
+          errors: [...new Set(errors)],
+          warnings: a.warnings,
+          diff,
+          preview: a.preview,
+        },
+      })
+    } finally {
+      locks.delete(id)
+    }
+  }
+
+  /**
+   * Re-update, step 2: applies the content fetched by fetchForReupdate to
+   * the existing Sanity document (sanity.updatePost — a `.patch().set()`,
+   * never a replace, so fields the importer doesn't manage are untouched).
+   * Re-fetches and re-validates the Doc one more time immediately before
+   * writing (same discipline as runPublish), refusing if it changed since
+   * the fetch, or if the slug/region drifted.
+   */
+  async function applyReupdate(id, user) {
+    const job = store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (!job.sanityDocumentId) throw new PublisherError('This blog has not been published yet.', { code: 'NOT_PUBLISHED', status: 409 })
+    if (!job.pendingUpdate) throw new PublisherError('Fetch the latest content first.', { code: 'NO_PENDING_UPDATE', status: 409 })
+    if (job.pendingUpdate.errors?.length) throw new PublisherError('Fix the problems shown in the preview, then fetch the latest content again.', { code: 'INVALID', status: 422 })
+    if (locks.has(id)) throw new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
+    locks.add(id)
+    const recordFailure = (message, code) => {
+      store.update(id, { updateHistory: [...(store.get(id).updateHistory || []), { at: new Date().toISOString(), by: user, status: 'failed', error: message }] })
+      throw new PublisherError(message, { code: code || 'ERROR', recoverable: true })
+    }
+    try {
+      const pending = job.pendingUpdate
+      let docJson
+      try {
+        docJson = await fetchDoc(job.documentId)
+      } catch (err) {
+        recordFailure(err.message, err.code)
+      }
+      if (pending.revisionId && docJson.revisionId && docJson.revisionId !== pending.revisionId) {
+        recordFailure('The Google Doc was edited after you fetched it. Fetch the latest content again before applying the update.', 'DOC_CHANGED')
+      }
+      let a
+      try {
+        a = await analyzeDocument(docJson, deps, { probe: false })
+      } catch (err) {
+        recordFailure(err.message, err.code)
+      }
+      if (a.fields.slug !== job.slug) recordFailure(`The Doc's Slug no longer matches the published slug ("${job.slug}"). Re-update does not change the slug.`, 'SLUG_CHANGED')
+      if (a.fields.region !== job.region) recordFailure(`The Doc's Region no longer matches the published region ("${job.region}"). Re-update does not change the region.`, 'REGION_CHANGED')
+      if (a.errors.length) recordFailure(a.errors[0], 'INVALID')
+
+      const existing = await deps.sanity.getFullPost(job.sanityDocumentId)
+      if (!existing) recordFailure('The Sanity document no longer exists. It may have been deleted.', 'NOT_FOUND')
+
+      const imgs = await processImages(a.imageItems, { fetchImage: deps.fetchImage, uploadImage: (buf, o) => deps.sanity.uploadImage(buf, o), format: deps.format })
+      if (imgs.errors.length) recordFailure(imgs.errors.join(' · '), 'IMAGE_FAILED')
+
+      const pt = toPortableText(a.parts, { linkMap: a.linkMap, images: imgs.bodyImages })
+      if (pt.errors.length) recordFailure(pt.errors.join(' · '), 'CONVERT_FAILED')
+
+      const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
+
+      // Template: a Template line in the Doc wins (Default clears the field, like every
+      // default post); no Template line leaves the post's current template as it is.
+      const unset = a.fields.templateFromDoc && a.fields.templateVariant === 'default' && existing.templateVariant ? ['templateVariant'] : []
+      try {
+        await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
+      } catch (err) {
+        recordFailure(err.message, err.code)
+      }
+
+      const updated = store.update(id, {
+        title: a.fields.title,
+        blogUrl: a.blogUrl,
+        pendingUpdate: null,
+        lastUpdatedAt: new Date().toISOString(),
+        lastUpdatedBy: user,
+        updateHistory: [...(store.get(id).updateHistory || []), { at: new Date().toISOString(), by: user, status: 'applied' }],
+      })
+      logger.info('blog re-updated', { job: id, docId: job.sanityDocumentId, user })
+      return updated
+    } finally {
+      locks.delete(id)
+    }
+  }
+
+  /**
+   * Two paths, chosen ONLY from the stored history entry (never from anything the
+   * browser sends):
+   *
+   * A. No sanityDocumentId (import/validation/publish failed before a document was
+   *    recorded, or a previously deleted entry): removes just this history entry and
+   *    its stored data (preview, pendingUpdate, stages). Makes no Sanity call at all.
+   *
+   * B. Has a sanityDocumentId: deletes ONLY that exact Sanity document (+ its draft),
+   *    after confirming the live document's own _id/slug/region still match this
+   *    entry (never by title alone). The entry is marked deleted only after Sanity
+   *    confirms the delete; any failure leaves the entry exactly as it was.
+   *
+   * Never deletes the original Google Doc, another history entry or another Sanity document.
+   */
+  async function deletePost(id, user) {
+    const job = store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (locks.has(id) || ['publishing', 'importing'].includes(job.status)) {
+      throw new PublisherError('This blog is still being processed. Wait for it to finish, then delete it.', { code: 'BUSY', status: 409 })
+    }
+    if (!job.sanityDocumentId) {
+      // Case A — history only.
+      store.remove(id, { removedBy: user, reason: 'history-entry-deleted' })
+      logger.info('history entry deleted', { job: id, status: job.status, documentId: job.documentId, user })
+      return { id, removed: true }
+    }
+    locks.add(id)
+    try {
+      const docId = job.sanityDocumentId
+      const existing = await deps.sanity.getFullPost(docId)
+      if (!existing) throw new PublisherError('This document no longer exists in Sanity (it may already be deleted).', { code: 'NOT_FOUND', status: 404 })
+      if (existing._id !== docId || existing.slug?.current !== job.slug || existing.region !== job.region) {
+        throw new PublisherError('The Sanity document no longer matches this history entry (its slug or region changed). Refusing to delete for safety — check it manually in Sanity Studio.', { code: 'IDENTITY_MISMATCH', status: 409 })
+      }
+      await deps.sanity.deletePost(docId)
+      const updated = store.update(id, {
+        status: 'deleted',
+        sanityDocumentId: null,
+        pendingUpdate: null,
+        lastError: null,
+        deletedAt: new Date().toISOString(),
+        deletedBy: user,
+        deletedDocumentId: docId,
+      })
+      logger.info('blog deleted', { job: id, docId, user })
+      return updated
+    } finally {
+      locks.delete(id)
+    }
+  }
+
+  return { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost }
+}

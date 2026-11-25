@@ -1,0 +1,257 @@
+/**
+ * HTTP layer: dashboard files + JSON API. No framework; node:http only.
+ *
+ * Security: every /api/blog route needs a signed session; POSTs need the custom
+ * `x-publisher-request` header (cannot be sent cross-site without CORS, which is
+ * never enabled) and a same-origin Origin; bodies are capped at 64 KB; responses
+ * carry a strict CSP. Errors returned to the browser are PublisherError messages
+ * only — never stack traces or secrets.
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { TOOL_ROOT, missingSettings } from '../config.mjs'
+import { createRateLimiter } from './rateLimit.mjs'
+import { extractDocumentId } from '../google/docUrl.mjs'
+import { PublisherError, redact } from '../util/misc.mjs'
+
+const PUBLIC_DIR = path.join(TOOL_ROOT, 'public')
+const STATIC = { '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/styles.css': ['styles.css', 'text/css; charset=utf-8'], '/format': ['../DOC-FORMAT.md', 'text/plain; charset=utf-8'] }
+const SECURITY_HEADERS = {
+  'content-security-policy': "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+  'cache-control': 'no-store',
+}
+
+function send(res, status, body, headers = {}) {
+  const isJson = typeof body !== 'string' && !Buffer.isBuffer(body)
+  res.writeHead(status, { ...SECURITY_HEADERS, ...(isJson ? { 'content-type': 'application/json; charset=utf-8' } : {}), ...headers })
+  res.end(isJson ? JSON.stringify(body) : body)
+}
+
+function readJson(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    if (!/^application\/json/i.test(req.headers['content-type'] || '')) return reject(new PublisherError('Expected JSON.', { status: 415 }))
+    let size = 0
+    const chunks = []
+    req.on('data', (c) => {
+      size += c.length
+      if (size > limit) {
+        reject(new PublisherError('Request too large.', { status: 413 }))
+        req.destroy()
+      } else chunks.push(c)
+    })
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {})
+      } catch {
+        reject(new PublisherError('Invalid JSON.', { status: 400 }))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+/**
+ * Client address for rate limiting. Behind a hosting proxy (trustProxy) the socket address is the
+ * proxy's, so the first X-Forwarded-For entry is used. That header can be forged by a client, which
+ * is why login is also limited per account name (see /api/login).
+ */
+export function clientIp(req, trustProxy) {
+  if (trustProxy) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+    if (forwarded) return forwarded
+  }
+  return req.socket.remoteAddress || 'unknown'
+}
+
+/** Health check: no sign-in, no details. 503 when the history directory is not writable. */
+function health(config) {
+  try {
+    if (config.dataDir) fs.accessSync(config.dataDir, fs.constants.W_OK)
+    return [200, { status: 'ok' }]
+  } catch {
+    return [503, { status: 'storage-unavailable' }]
+  }
+}
+
+/** History row: what the dashboard table needs. */
+export function summarize(job) {
+  return {
+    id: job.id,
+    title: job.title || job.documentTitle || '(not imported)',
+    docUrl: job.docUrl,
+    sanityDocumentId: job.sanityDocumentId || null,
+    slug: job.slug || null,
+    region: job.region || null,
+    status: job.status,
+    createdAt: job.createdAt,
+    publishedAt: job.publishedAt || null,
+    // URL the post will have on the website (generated from region + slug; the publisher does not deploy).
+    blogUrl: job.blogUrl || null,
+    createdBy: job.createdBy || null,
+    error: job.lastError?.message || (job.status === 'invalid' ? job.errors?.[0] : null) || null,
+    canRetryPublish: job.status === 'failed' && job.lastError?.recoverable !== false,
+    // Re-update needs both the Google Doc source and the Sanity document it maps to.
+    canReupdate: Boolean(job.sanityDocumentId && job.documentId) && job.status !== 'deleted',
+    // Delete works for every entry except one that is mid-import/publish: entries with a
+    // Sanity document delete it (identity-checked); the rest only lose their history record.
+    canDelete: !['publishing', 'importing'].includes(job.status),
+    deleteKind: job.sanityDocumentId ? 'sanity' : 'history',
+    hasPendingUpdate: Boolean(job.pendingUpdate),
+    lastUpdatedAt: job.lastUpdatedAt || null,
+    lastUpdatedBy: job.lastUpdatedBy || null,
+    updateHistory: job.updateHistory || [],
+    deletedAt: job.deletedAt || null,
+    deletedBy: job.deletedBy || null,
+  }
+}
+
+export function createApp({ config, auth, pipeline, store, docs, logger }) {
+  const limits = {
+    login: createRateLimiter({ limit: 10, windowMs: 15 * 60000 }),
+    // Per account name, independent of the (forgeable) forwarded address.
+    loginName: createRateLimiter({ limit: 20, windowMs: 15 * 60000 }),
+    read: createRateLimiter({ limit: 300, windowMs: 60000 }),
+    import: createRateLimiter({ limit: 30, windowMs: 10 * 60000 }),
+    publish: createRateLimiter({ limit: 10, windowMs: 10 * 60000 }),
+  }
+  const limit = (bucket, key) => {
+    if (!limits[bucket].allow(`${bucket}:${key}`)) throw new PublisherError('Too many requests. Wait a few minutes and try again.', { code: 'RATE_LIMITED', status: 429 })
+  }
+
+  return async function handle(req, res) {
+    const url = new URL(req.url, 'http://localhost')
+    const ip = clientIp(req, config.trustProxy)
+    // Served over HTTPS (secure cookies on): tell browsers to keep using HTTPS.
+    if (config.secureCookies) res.setHeader('strict-transport-security', 'max-age=31536000')
+    try {
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/healthz') {
+        const [status, body] = health(config)
+        return send(res, status, body)
+      }
+      if (req.method === 'GET' && STATIC[url.pathname]) {
+        const [file, type] = STATIC[url.pathname]
+        return send(res, 200, fs.readFileSync(path.join(PUBLIC_DIR, file)), { 'content-type': type })
+      }
+      if (!url.pathname.startsWith('/api/')) return send(res, 404, { error: 'Not found' })
+
+      if (req.method === 'POST') {
+        if (req.headers['x-publisher-request'] !== '1') throw new PublisherError('Missing request header.', { status: 403 })
+        const origin = req.headers.origin
+        if (origin) {
+          // The host the browser used: Host, or (behind a trusted proxy that rewrites Host) X-Forwarded-Host.
+          const hosts = [req.headers.host, config.trustProxy ? req.headers['x-forwarded-host'] : null].filter(Boolean)
+          let originHost = null
+          try {
+            originHost = new URL(origin).host
+          } catch {
+            // "null" or malformed Origin → refused below
+          }
+          if (!originHost || !hosts.includes(originHost)) throw new PublisherError('Cross-site request refused.', { status: 403 })
+        }
+      }
+
+      // ── Session
+      if (url.pathname === '/api/session' && req.method === 'GET') {
+        return send(res, 200, {
+          user: auth.userFromRequest(req),
+          authConfigured: auth.enabled,
+          missingSettings: missingSettings(config),
+          siteOrigin: config.siteOrigin,
+        })
+      }
+      if (url.pathname === '/api/login' && req.method === 'POST') {
+        limit('login', ip)
+        const body = await readJson(req)
+        limit('loginName', String(body.name || '').trim().toLowerCase().slice(0, 100))
+        if (!auth.enabled) throw new PublisherError('Sign-in is not configured. Set PUBLISHER_ACCOUNTS and PUBLISHER_SESSION_SECRET.', { status: 503 })
+        const user = auth.login(body.name, body.password)
+        if (!user) {
+          logger.warn('login failed', { ip })
+          throw new PublisherError('Wrong name or password.', { status: 401 })
+        }
+        logger.info('login', { user, ip })
+        return send(res, 200, { user }, { 'set-cookie': auth.sessionCookie(user) })
+      }
+      if (url.pathname === '/api/logout' && req.method === 'POST') {
+        return send(res, 200, { ok: true }, { 'set-cookie': auth.clearCookie() })
+      }
+
+      // ── Everything below requires a signed-in user
+      const user = auth.userFromRequest(req)
+      if (!user) throw new PublisherError('Please sign in.', { code: 'UNAUTHENTICATED', status: 401 })
+
+      if (req.method === 'GET') limit('read', user)
+
+      if (url.pathname === '/api/blog/validate-url' && req.method === 'POST') {
+        limit('import', user)
+        const { url: docUrl } = await readJson(req)
+        const documentId = extractDocumentId(docUrl)
+        const doc = await docs.getDocument(documentId)
+        return send(res, 200, { ok: true, documentId, title: doc.title || '' })
+      }
+      if (url.pathname === '/api/blog/import' && req.method === 'POST') {
+        limit('import', user)
+        const { url: docUrl } = await readJson(req)
+        const job = await pipeline.importDoc(docUrl, user)
+        return send(res, 201, job)
+      }
+      if (url.pathname === '/api/blog/validate' && req.method === 'POST') {
+        limit('import', user)
+        const { id } = await readJson(req)
+        return send(res, 200, await pipeline.revalidate(String(id || '')))
+      }
+      if (url.pathname === '/api/blog/history' && req.method === 'GET') {
+        return send(res, 200, { jobs: store.list().slice(0, 200).map(summarize) })
+      }
+
+      const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete)$/)
+      if (m) {
+        const [, id, action] = m
+        const job = store.get(id)
+        if (!job) throw new PublisherError('Job not found.', { status: 404 })
+        if (action === 'preview' && req.method === 'GET') {
+          return send(res, 200, {
+            ...summarize(job),
+            preview: job.preview || null,
+            errors: job.errors,
+            warnings: job.warnings,
+            stages: job.stages,
+            pendingUpdate: job.pendingUpdate || null,
+          })
+        }
+        if (action === 'status' && req.method === 'GET') return send(res, 200, { ...summarize(job), stages: job.stages, lastError: job.lastError || null })
+        if (action === 'publish' && req.method === 'POST') {
+          limit('publish', user)
+          const { job: started } = pipeline.publish(id, user)
+          logger.info('publish requested', { job: id, user })
+          return send(res, 202, summarize(started))
+        }
+        if (action === 'reupdate/fetch' && req.method === 'POST') {
+          limit('import', user)
+          const updated = await pipeline.fetchForReupdate(id, user)
+          return send(res, 200, { ...summarize(updated), pendingUpdate: updated.pendingUpdate || null })
+        }
+        if (action === 'reupdate/apply' && req.method === 'POST') {
+          limit('publish', user)
+          const updated = await pipeline.applyReupdate(id, user)
+          return send(res, 200, summarize(updated))
+        }
+        if (action === 'delete' && req.method === 'POST') {
+          limit('publish', user)
+          // The request body is ignored: what gets deleted comes from the stored entry only.
+          const result = await pipeline.deletePost(id, user)
+          logger.info('delete requested', { job: id, user, kind: result.removed ? 'history' : 'sanity' })
+          return send(res, 200, result.removed ? { id, removed: true } : summarize(result))
+        }
+      }
+      return send(res, 404, { error: 'Not found' })
+    } catch (err) {
+      if (err instanceof PublisherError) return send(res, err.status || 400, { error: err.message, code: err.code })
+      logger.error('unhandled', { path: url.pathname, error: redact(err?.stack || err) })
+      return send(res, 500, { error: 'Something went wrong. Check the publisher log.' })
+    }
+  }
+}

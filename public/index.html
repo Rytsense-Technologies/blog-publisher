@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Blog Publisher · Rytsense</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">R</span><div><strong>Blog Publisher</strong><small>Google Docs → Sanity CMS</small></div></div>
+    <div class="who" id="who" hidden><span id="whoName"></span><button class="link" id="logout" type="button">Sign out</button></div>
+  </header>
+
+  <main>
+    <div class="notice warn" id="missing" hidden></div>
+    <div class="notice info" id="scopeInfo" hidden><strong>Publishes to Sanity only.</strong> Publish creates the blog post as a published document in Sanity (production dataset) and shows its Sanity ID and blog URL. The website is built and deployed separately; this tool does not deploy it.</div>
+
+    <!-- Sign in -->
+    <section class="card narrow" id="loginCard" hidden>
+      <h2>Sign in</h2>
+      <form id="loginForm" class="stack">
+        <label>Name <input name="name" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary" type="submit">Sign in</button>
+        <p class="error" id="loginError" role="alert"></p>
+      </form>
+    </section>
+
+    <div id="app" hidden>
+      <!-- Import -->
+      <section class="card">
+        <h2>1 · Import a blog</h2>
+        <p class="muted">Paste the Google Doc link. The doc must be shared (Viewer) with the publisher's service account and follow the <a href="/format" target="_blank">document format</a>.</p>
+        <form id="importForm" class="row">
+          <input id="docUrl" type="url" placeholder="https://docs.google.com/document/d/…/edit" required aria-label="Google Docs URL">
+          <button class="btn" id="validateUrlBtn" type="button">Validate URL</button>
+          <button class="btn primary" id="importBtn" type="submit">Import</button>
+        </form>
+        <p class="hint" id="importMsg" role="status"></p>
+      </section>
+
+      <!-- Preview + status -->
+      <div class="grid" id="jobArea" hidden>
+        <section class="card">
+          <div class="card-head">
+            <h2>2 · Preview</h2>
+            <div class="actions">
+              <button class="btn" id="revalidateBtn" type="button">Re-validate</button>
+              <button class="btn primary" id="publishBtn" type="button">Publish</button>
+            </div>
+          </div>
+          <div id="problems"></div>
+          <dl class="fields" id="fields"></dl>
+          <h3>Images</h3>
+          <div id="images" class="images"></div>
+          <h3>Content</h3>
+          <article class="pv" id="content"></article>
+          <h3>Sidebar CTA</h3>
+          <div class="pv" id="sidebarCta"></div>
+          <h3 id="faqTitle">FAQs</h3>
+          <div class="pv" id="faqs"></div>
+          <h3>Links</h3>
+          <ul class="links" id="links"></ul>
+        </section>
+
+        <section class="card sticky">
+          <h2>3 · Publishing to Sanity</h2>
+          <ol class="stages" id="stages"></ol>
+          <p class="error" id="jobError" role="alert"></p>
+          <div class="actions" id="jobActions"></div>
+          <div class="result" id="result" hidden></div>
+        </section>
+      </div>
+
+      <!-- History -->
+      <section class="card">
+        <div class="card-head"><h2>Publishing history</h2><button class="btn" id="refreshHistory" type="button">Refresh</button></div>
+        <div class="table-wrap">
+          <table class="history">
+            <thead><tr><th>Blog</th><th>Region</th><th>Slug</th><th>Sanity ID</th><th>Blog URL</th><th>Status</th><th>Imported</th><th>Published</th><th>Last updated</th><th>Actions</th></tr></thead>
+            <tbody id="history"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Re-update modal -->
+  <dialog id="reupdateDialog">
+    <h3>Re-update Blog</h3>
+    <div id="reupdateConfirmStep">
+      <p>Have you made any changes to the original Google Doc?</p>
+      <div class="actions">
+        <button class="btn primary" id="reupdateFetchBtn" type="button">Yes, Fetch Latest Content</button>
+        <button class="btn" id="reupdateCancelBtn" type="button">Cancel</button>
+      </div>
+    </div>
+    <div id="reupdatePreviewStep" hidden>
+      <div id="reupdateProblems"></div>
+      <div class="modal-scroll">
+        <h4>Changes detected</h4>
+        <table class="diff" id="reupdateDiff"></table>
+        <h4>Sidebar CTA</h4>
+        <div class="pv" id="reupdateSidebarCta"></div>
+      </div>
+      <p class="hint">Reviewing the full content preview? Fetching latest content for Re-update does not change what's currently published until you click "Update Existing Blog" below.</p>
+      <div class="actions">
+        <button class="btn primary" id="reupdateApplyBtn" type="button">Update Existing Blog</button>
+        <button class="btn" id="reupdateCancelBtn2" type="button">Cancel</button>
+      </div>
+      <p class="error" id="reupdateError" role="alert"></p>
+    </div>
+  </dialog>
+
+  <!-- Delete modal -->
+  <dialog id="deleteDialog">
+    <h3 id="deleteTitle">Delete Blog</h3>
+    <dl class="fields" id="deleteFields"></dl>
+    <p class="warn-text" id="deleteMessage">This will permanently delete the selected Sanity blog document. The original Google Doc will not be deleted.</p>
+    <div class="actions">
+      <button class="btn danger" id="deleteConfirmBtn" type="button">Delete Permanently</button>
+      <button class="btn" id="deleteCancelBtn" type="button">Cancel</button>
+    </div>
+    <p class="error" id="deleteError" role="alert"></p>
+  </dialog>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

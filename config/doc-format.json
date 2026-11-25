@@ -1,0 +1,50 @@
+{
+  "$comment": "Google Docs blog format. Writers follow tools/blog-publisher/DOC-FORMAT.md. Labels are matched case-insensitively; the first label in each list is the one shown in the docs.",
+  "metadataLabels": {
+    "title": ["Title", "Blog Title", "Post Title"],
+    "slug": ["Slug", "URL Slug", "URL"],
+    "region": ["Region"],
+    "seoTitle": ["SEO Title", "Meta Title"],
+    "seoDescription": ["SEO Description", "Meta Description"],
+    "excerpt": ["Excerpt", "Summary"],
+    "author": ["Author"],
+    "category": ["Category", "Primary Category"],
+    "tags": ["Tags"],
+    "templateVariant": ["Template", "Template Variant"],
+    "bannerImageUrl": ["Banner Image URL", "Banner Image", "Featured Image"],
+    "bannerImageAlt": ["Banner Image Alt", "Banner Alt", "Featured Image Alt"],
+    "showcaseImageUrl": ["Showcase Image URL", "Showcase Image"],
+    "showcaseImageAlt": ["Showcase Image Alt", "Showcase Alt"],
+    "focusKeyword": ["Focus Keyword"],
+    "publishedAt": ["Published Date", "Publish Date"]
+  },
+  "contentStartMarkers": ["Content", "Blog Content", "--- CONTENT ---", "=== CONTENT ==="],
+  "faqHeadings": ["FAQs", "FAQ", "Frequently Asked Questions"],
+  "faqQuestionPrefixes": ["Q:", "Question:"],
+  "faqAnswerPrefixes": ["A:", "Answer:"],
+  "imageLine": {
+    "prefixes": ["Image:", "Image URL:"],
+    "altPrefixes": ["Alt:", "Alt text:"],
+    "captionPrefixes": ["Caption:"]
+  },
+  "regionAliases": {
+    "global": ["global", "worldwide", "international", "india"],
+    "us": ["us", "usa", "u.s.", "united states"]
+  },
+  "templateAliases": {
+    "default": ["default", "standard"],
+    "checklist-v2": ["checklist-v2", "checklist", "checklist v2", "checklist (v2)"],
+    "rcm-v3": ["rcm-v3", "rcm", "rcm v3", "rcm (v3)"]
+  },
+  "$templateComment": "Keys must match the templateVariant options in sanity/schemas/documents/post.ts (a test enforces this). Labels are the Studio titles.",
+  "templateLabels": {
+    "default": "Default",
+    "checklist-v2": "Checklist (v2)",
+    "rcm-v3": "RCM (v3)"
+  },
+  "keepExternalImageHosts": ["res.cloudinary.com"],
+  "externalLinks": { "noFollow": true, "openInNewTab": true },
+  "internalLinkLimit": 15,
+  "siteOrigin": "https://rytsensetech.com",
+  "siteHosts": ["rytsensetech.com", "www.rytsensetech.com"]
+}
