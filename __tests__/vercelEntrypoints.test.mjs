@@ -69,12 +69,12 @@ describe('/healthz (M1: Neon mode runs a real, bounded connectivity check instea
   let base
   afterEach(() => server?.close())
 
-  async function start(dataDir, storeOverrides = {}) {
+  async function start(dataDir, storeOverrides = {}, logger = silentLogger) {
     const t = setup({ docJson: sampleBlogDoc() })
     Object.assign(t.store, storeOverrides)
     const auth = createAuth({ accounts: `ram:${hashPassword('a-long-password-1')}`, sessionSecret: 'q'.repeat(40), secureCookies: false })
     const config = { ...t.config, dataDir, google: {}, sanity: {} }
-    server = http.createServer(createApp({ config, auth, pipeline: t.pipeline, store: t.store, docs: t.docs, logger: silentLogger }))
+    server = http.createServer(createApp({ config, auth, pipeline: t.pipeline, store: t.store, docs: t.docs, logger }))
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
     base = `http://127.0.0.1:${server.address().port}`
   }
@@ -115,6 +115,70 @@ describe('/healthz (M1: Neon mode runs a real, bounded connectivity check instea
   // What IS tested here (above) is the half that's actually app.mjs's responsibility: whatever
   // error store.ping() eventually produces — including a real timeout — is handled as 503
   // without leaking details, never left to propagate as a 500 or an unhandled rejection.
+
+  describe('M-2: a Neon ping failure is logged server-side (redacted), without changing the minimal HTTP response', () => {
+    function collectingLogger() {
+      const entries = { info: [], warn: [], error: [] }
+      return {
+        entries,
+        info: (msg, meta) => entries.info.push({ msg, meta }),
+        warn: (msg, meta) => entries.warn.push({ msg, meta }),
+        error: (msg, meta) => entries.error.push({ msg, meta }),
+      }
+    }
+
+    it('logs a concise, redacted diagnostic on failure, while the HTTP response stays exactly minimal', async () => {
+      const logger = collectingLogger()
+      await withEnv({ PUBLISHER_STORE: 'neon' }, async () => {
+        await start(
+          '/tmp',
+          { ping: async () => { throw new Error('connection refused to postgres://neondb_owner:ASecret123@ep-host.neon.tech/neondb') } },
+          logger,
+        )
+        const res = await fetch(`${base}/healthz`)
+        expect(res.status).toBe(503)
+        expect(await res.text()).toBe('{"status":"database-unavailable"}')
+      })
+
+      expect(logger.entries.error).toHaveLength(1)
+      expect(logger.entries.error[0].msg).toBe('neon health check failed')
+      const logged = JSON.stringify(logger.entries.error[0])
+      expect(logged).toContain('[redacted]') // the credential was replaced, not just hidden from the HTTP response
+      expect(logged).not.toContain('ASecret123')
+      expect(logged).not.toContain('neondb_owner')
+    })
+
+    it('never logs a private key, even if the underlying error message happened to carry one', async () => {
+      const logger = collectingLogger()
+      await withEnv({ PUBLISHER_STORE: 'neon' }, async () => {
+        await start(
+          '/tmp',
+          { ping: async () => { throw new Error('auth failed with key -----BEGIN PRIVATE KEY-----\nMIIBogIBAAJCAM==\n-----END PRIVATE KEY-----') } },
+          logger,
+        )
+        await fetch(`${base}/healthz`)
+      })
+      const logged = JSON.stringify(logger.entries.error)
+      expect(logged).not.toContain('MIIBogIBAAJCAM==')
+    })
+
+    it('logs nothing on success', async () => {
+      const logger = collectingLogger()
+      await withEnv({ PUBLISHER_STORE: 'neon' }, async () => {
+        await start('/tmp', { ping: async () => {} }, logger)
+        await fetch(`${base}/healthz`)
+      })
+      expect(logger.entries.error).toHaveLength(0)
+    })
+
+    it('JSON-store mode still logs nothing on a storage failure — M-2 only adds logging to the Neon path', async () => {
+      const logger = collectingLogger()
+      await start('/no/such/unwritable/path', {}, logger) // PUBLISHER_STORE not set to neon — JSON-store path
+      const res = await fetch(`${base}/healthz`)
+      expect(res.status).toBe(503)
+      expect(logger.entries.error).toHaveLength(0)
+    })
+  })
 })
 
 describe('productionProblems() on Vercel: DATABASE_URL / INNGEST_EVENT_KEY / INNGEST_SIGNING_KEY are required', () => {

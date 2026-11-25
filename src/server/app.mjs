@@ -73,19 +73,22 @@ export function clientIp(req, trustProxy) {
 }
 
 /**
- * Health check: no sign-in, no details in the response body ever (never a connection string, a
- * database error message, or anything else from `err`).
+ * Health check. The HTTP response never carries any detail beyond the status word — no
+ * connection string, no database error text, no stack. A Neon failure is still logged
+ * server-side (redacted) so an operator watching logs has something to go on; nothing is logged
+ * for the JSON-store path (unchanged — it never was before).
  *  - JSON file store (local/Render, unchanged): 503 if the history directory isn't writable.
  *  - Neon store (Vercel): a writable local disk means nothing there, so instead this runs a
  *    bounded SELECT 1 through the store's own connection (store.ping()) and is 503 if that
  *    fails or times out.
  */
-async function health(config, store) {
+async function health(config, store, logger) {
   if (useNeonStore()) {
     try {
       await store.ping()
       return [200, { status: 'ok' }]
-    } catch {
+    } catch (err) {
+      logger?.error('neon health check failed', { error: redact(err?.message || String(err)) })
       return [503, { status: 'database-unavailable' }]
     }
   }
@@ -149,7 +152,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
     if (config.secureCookies) res.setHeader('strict-transport-security', HSTS_VALUE)
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/healthz') {
-        const [status, body] = await health(config, store)
+        const [status, body] = await health(config, store, logger)
         return send(res, status, body)
       }
       if (req.method === 'GET' && STATIC[url.pathname]) {

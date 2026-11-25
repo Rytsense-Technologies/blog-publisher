@@ -261,24 +261,40 @@ it had no real guarantee of ever completing; awaiting it inline instead would ha
 to every rate-limit decision for a concern unrelated to the decision itself). Cleanup is now a
 standalone script, run independently of any request:
 
+This is a **destructive** script (it deletes rows), so it has two deliberate safety gates, both
+checked before it ever connects to a database:
+
+- It never reads this project's local `.env` — `DATABASE_URL` must be set explicitly in the
+  environment the command actually runs with. Running it with no `DATABASE_URL` set does **not**
+  fall back to the one in `.env`; it refuses immediately.
+- It requires an explicit `--yes` flag. Without it, it refuses immediately, even with a valid
+  `DATABASE_URL`.
+
 ```bash
-DATABASE_URL=<neon pooled connection string> npm run cleanup-rate-limits
-# optional flags, both default to sensible values:
+DATABASE_URL=<neon pooled connection string> npm run cleanup-rate-limits -- --yes
+# optional flags, all default to sensible values:
 #   --max-age-hours=2   (delete rows older than this; windows are at most 15 minutes in this app)
 #   --batch-size=1000   (rows per DELETE statement, so one run never locks/scans everything at once)
+#   --max-batches=100   (caps total work per invocation; if there's a huge backlog it stops safely
+#                         and reports how much it did — just run the same command again to continue)
 ```
+
+Before deleting anything, it prints which database it's about to touch (host + database name) —
+never credentials, never the full connection string — so you can confirm it's pointed at the
+right place.
 
 **This repo does not run this on a schedule, and nothing wires it into `vercel.json`.** Whether
 and how often to run it is your call; some options if you want it automatic:
 - **Vercel Cron Jobs** — add a `crons` entry to `vercel.json` pointing at a small wrapper
   endpoint that calls `cleanupRateLimits()` (Vercel Cron Jobs invoke an HTTP endpoint, not an
   arbitrary script, so this needs a thin `api/` route around the function in
-  `scripts/cleanup-rate-limits.mjs` if you want this route). This is a deliberate choice to make,
-  not something this migration enables for you — Cron Jobs have their own billing/plan
-  implications on Vercel.
+  `scripts/cleanup-rate-limits.mjs` if you want this route — and that route would need its own
+  way of supplying `--yes`-equivalent intent and the explicit database target, since there's no
+  CLI invocation to pass flags to). This is a deliberate choice to make, not something this
+  migration enables for you — Cron Jobs have their own billing/plan implications on Vercel.
 - **A scheduled GitHub Actions workflow** (or any other scheduler you already run) that checks
-  out this repo and runs the `npm run cleanup-rate-limits` command above with `DATABASE_URL` set
-  as a secret.
+  out this repo and runs the `npm run cleanup-rate-limits -- --yes` command above with
+  `DATABASE_URL` set as a secret (never committed, never logged by the workflow).
 - **Just run it by hand occasionally.** The table grows slowly (one row per limiter bucket per
   window), so there's no urgency — this is housekeeping, not a correctness requirement.
 
