@@ -19,8 +19,13 @@ export function createNeonRateLimiter(sql, { limit, windowMs }) {
         RETURNING count
       `
       // Cheap, unsynchronized housekeeping — fine if it occasionally runs twice or not at all.
+      // A failure here (sync throw or async rejection) must never affect allow()'s own result.
       if (Math.random() < 0.01) {
-        sql`DELETE FROM publisher_rate_limits WHERE window_start < ${new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()}`.catch(() => {})
+        try {
+          sql`DELETE FROM publisher_rate_limits WHERE window_start < ${new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()}`.catch(() => {})
+        } catch {
+          // ignore — best-effort cleanup only
+        }
       }
       return rows[0].count <= limit
     },

@@ -10,10 +10,31 @@ export function createFakeSql() {
   const jobs = new Map() // id -> { id, status, created_at, updated_at, payload }
   const removed = [] // { id, removed_at, payload }
   const migrations = new Map() // source_key -> { sha256, imported_at, jobs_imported, removed_jobs_imported }
+  const rateLimits = new Map() // "key|window_start" -> { key, window_start, count }
   const calls = []
+  let failWhen = null // optional (text) => boolean, set via sql._failWhen(fn), for fault-injection tests
 
   function exec(text, values) {
     calls.push(text)
+    if (failWhen && failWhen(text)) throw new Error('fake sql: simulated database failure')
+    if (text.includes('INSERT INTO publisher_rate_limits')) {
+      // The real query is a single atomic statement (INSERT ... ON CONFLICT ... DO UPDATE ...
+      // RETURNING) — read-modify-write happens in this one exec() call, with no `await` in
+      // between, so "concurrent" calls to this branch are inherently serialized the same way a
+      // single Postgres statement on one row is. See the test file for what that does and does
+      // not prove.
+      const [key, window_start] = values
+      const k = `${key}|${window_start}`
+      const existing = rateLimits.get(k)
+      const count = existing ? existing.count + 1 : 1
+      rateLimits.set(k, { key, window_start, count })
+      return [{ count }]
+    }
+    if (text.includes('DELETE FROM publisher_rate_limits')) {
+      const [cutoff] = values
+      for (const [k, row] of rateLimits) if (row.window_start < cutoff) rateLimits.delete(k)
+      return []
+    }
     if (text.includes('INSERT INTO publisher_jobs')) {
       const [id, status, created_at, updated_at, payload] = values
       jobs.set(id, { id, status, created_at, updated_at, payload: JSON.parse(payload) })
@@ -89,6 +110,8 @@ export function createFakeSql() {
   sql._jobs = jobs
   sql._removed = removed
   sql._migrations = migrations
+  sql._rateLimits = rateLimits
   sql._calls = calls
+  sql._failWhen = (fn) => { failWhen = fn }
   return sql
 }

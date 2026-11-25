@@ -18,13 +18,17 @@ import { useNeonStore } from '../jobs/storeFactory.mjs'
 
 const PUBLIC_DIR = path.join(TOOL_ROOT, 'public')
 const STATIC = { '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/styles.css': ['styles.css', 'text/css; charset=utf-8'], '/format': ['../DOC-FORMAT.md', 'text/plain; charset=utf-8'] }
-const SECURITY_HEADERS = {
+// Exported so a test can confirm vercel.json's static-asset `headers` block (for /, /app.js,
+// /styles.css — served by Vercel's CDN directly, bypassing this file entirely) stays in sync
+// with these, instead of the two drifting apart silently.
+export const SECURITY_HEADERS = {
   'content-security-policy': "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'x-frame-options': 'DENY',
   'cache-control': 'no-store',
 }
+export const HSTS_VALUE = 'max-age=31536000'
 
 function send(res, status, body, headers = {}) {
   const isJson = typeof body !== 'string' && !Buffer.isBuffer(body)
@@ -132,7 +136,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
     const url = new URL(req.url, 'http://localhost')
     const ip = clientIp(req, config.trustProxy)
     // Served over HTTPS (secure cookies on): tell browsers to keep using HTTPS.
-    if (config.secureCookies) res.setHeader('strict-transport-security', 'max-age=31536000')
+    if (config.secureCookies) res.setHeader('strict-transport-security', HSTS_VALUE)
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/healthz') {
         const [status, body] = health(config)
