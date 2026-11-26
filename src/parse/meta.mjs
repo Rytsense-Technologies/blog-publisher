@@ -17,10 +17,14 @@ export function slugify(input) {
 
 export const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
+// Mirrors REGION_BLOG_BASE in sanity/schemas/documents/post.ts — every region but
+// 'global' gets its own path segment; 'global' (and anything unrecognised) is the site root.
+const REGION_BLOG_PATH = { us: '/us/blog/', hvac: '/hvac/blog/', nemt: '/nemt/blog/', 'home-services': '/home-services/blog/' }
+
 /** Public URL for a post; mirrors the Studio preview and the site routes. */
 export function postUrl(siteOrigin, region, slug) {
   const origin = String(siteOrigin).replace(/\/+$/, '')
-  return region === 'us' ? `${origin}/us/blog/${slug}/` : `${origin}/blog/${slug}/`
+  return `${origin}${REGION_BLOG_PATH[region] || '/blog/'}${slug}/`
 }
 
 function pickAlias(value, aliases) {
@@ -59,7 +63,7 @@ export function normalizeMeta(parsed, format) {
   if (!meta.region) errors.push(`${label('region')} is missing. Add "${label('region')}: Global" or "${label('region')}: US".`)
   else {
     region = pickAlias(meta.region, format.regionAliases)
-    if (!region) errors.push(`${label('region')} "${meta.region}" is not recognised. Use Global or US.`)
+    if (!region) errors.push(`${label('region')} "${meta.region}" is not recognised. Use Global, US, HVAC, NEMT or Home Services.`)
   }
 
   // No Template line = the existing default behaviour (field left unset in Sanity).

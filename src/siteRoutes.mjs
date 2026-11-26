@@ -1,6 +1,7 @@
 /**
  * Real site route index, built from the Next.js app's own sitemap files
- * (public/sitemap.xml + public/us/sitemap.xml) — not a guess, not hardcoded.
+ * (public/sitemap.xml + one per region: public/<region>/sitemap.xml) — not a guess, not
+ * hardcoded. A region without its own sitemap file yet is simply skipped (see loadSiteRoutes).
  * Used to validate CTA / internal-link destinations against pages that
  * actually exist, the same way the writer's audience would experience a
  * broken link.
@@ -38,7 +39,7 @@ function extractPaths(xml, origin) {
  * can distinguish "no data available" from "really zero routes".
  */
 export function loadSiteRoutes({ repoRoot = REPO_ROOT } = {}) {
-  const files = [path.join(repoRoot, 'public', 'sitemap.xml'), path.join(repoRoot, 'public', 'us', 'sitemap.xml')]
+  const files = ['', 'us', 'hvac', 'nemt', 'home-services'].map((region) => path.join(repoRoot, 'public', region, 'sitemap.xml'))
   const paths = new Set()
   let found = false
   for (const file of files) {
@@ -63,7 +64,7 @@ export function createLiveSiteRoutes({ siteOrigin, fetchImpl = fetch, ttlMs = 10
   const refresh = async () => {
     const paths = new Set()
     let found = false
-    for (const p of ['/sitemap.xml', '/us/sitemap.xml']) {
+    for (const p of ['/sitemap.xml', '/us/sitemap.xml', '/hvac/sitemap.xml', '/nemt/sitemap.xml', '/home-services/sitemap.xml']) {
       try {
         const res = await fetchImpl(`${siteOrigin}${p}`, { headers: { 'user-agent': 'rytsense-blog-publisher/1.0' }, signal: AbortSignal.timeout(timeoutMs) })
         if (!res.ok) continue

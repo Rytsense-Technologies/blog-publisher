@@ -12,7 +12,7 @@ One "Label: value" per line (or a 2-column table with the label on the left):
 
   Title: AI in Radiology Billing: A Practical Guide           (required, max 120)
   Slug: ai-radiology-billing-guide                            (lowercase-with-hyphens; a full post URL also works)
-  Region: US                                                  (required: Global or US)
+  Region: US                                                  (required: Global, US, HVAC, NEMT or Home Services)
   SEO Title: AI in Radiology Billing | Rytsense               (required, aim 30–60 chars)
   SEO Description: How AI cuts radiology billing denials…    (required, aim 110–160 chars)
   Excerpt: Short summary for blog cards                       (optional, max 220; defaults to SEO Description)

@@ -103,6 +103,12 @@ describe('Portable Text conversion (richBody)', () => {
     expect(classifyHref('javascript:alert(1)', format).kind).toBe('invalid')
   })
 
+  it('classifies post links for the vertical regions (HVAC, NEMT, Home Services)', () => {
+    expect(classifyHref('https://rytsensetech.com/hvac/blog/x-y/', format)).toMatchObject({ kind: 'post', region: 'hvac', slug: 'x-y' })
+    expect(classifyHref('https://rytsensetech.com/nemt/blog/x-y/', format)).toMatchObject({ kind: 'post', region: 'nemt', slug: 'x-y' })
+    expect(classifyHref('https://rytsensetech.com/home-services/blog/x-y/', format)).toMatchObject({ kind: 'post', region: 'home-services', slug: 'x-y' })
+  })
+
   it('builds the post document in the existing schema shape', async () => {
     const { fields, body, inlineFaq } = await convert()
     const doc = buildPostDocument({
@@ -122,5 +128,9 @@ describe('Portable Text conversion (richBody)', () => {
     expect(doc.templateVariant).toBeUndefined() // Default = unset, like existing posts
     expect(doc.readingTimeMinutes).toBeGreaterThanOrEqual(1)
     expect(postDocumentId('global', 'a-b')).toBe('post-global-a-b')
+    expect(postDocumentId('hvac', 'a-b')).toBe('post-hvac-a-b')
+    expect(postDocumentId('nemt', 'a-b')).toBe('post-nemt-a-b')
+    expect(postDocumentId('home-services', 'a-b')).toBe('post-home-services-a-b')
+    expect(postDocumentId('mars', 'a-b')).toBe('post-global-a-b') // unknown region never guessed — falls back like before
   })
 })

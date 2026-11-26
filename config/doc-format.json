@@ -29,7 +29,10 @@
   },
   "regionAliases": {
     "global": ["global", "worldwide", "international", "india"],
-    "us": ["us", "usa", "u.s.", "united states"]
+    "us": ["us", "usa", "u.s.", "united states"],
+    "hvac": ["hvac"],
+    "nemt": ["nemt"],
+    "home-services": ["home-services", "home services"]
   },
   "templateAliases": {
     "default": ["default", "standard"],

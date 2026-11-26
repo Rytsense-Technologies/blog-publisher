@@ -37,8 +37,8 @@ export function classifyHref(rawHref, format, siteRoutes = null) {
   const isSite = href.startsWith('/') || format.siteHosts.includes(url.hostname.toLowerCase())
   if (!isSite) return { kind: 'external', href: url.href }
   const abs = `${format.siteOrigin}${url.pathname}${url.search}${url.hash}`
-  const m = url.pathname.match(/^\/(us\/)?blog\/([a-z0-9-]+)\/?$/)
-  if (m && m[2] !== 'category' && m[2] !== 'page') return { kind: 'post', region: m[1] ? 'us' : 'global', slug: m[2], href: abs }
+  const m = url.pathname.match(/^\/(?:(us|hvac|nemt|home-services)\/)?blog\/([a-z0-9-]+)\/?$/)
+  if (m && m[2] !== 'category' && m[2] !== 'page') return { kind: 'post', region: m[1] || 'global', slug: m[2], href: abs }
   const result = { kind: 'site', href: abs }
   if (siteRoutes) {
     const pathname = url.pathname.endsWith('/') ? url.pathname : `${url.pathname}/`

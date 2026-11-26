@@ -27,6 +27,8 @@ async function api(path, { method = 'GET', body } = {}) {
   return json
 }
 
+// Mirrors the Studio titles in sanity/schemas/documents/post.ts's region field.
+const REGION_LABEL = { global: 'Global', us: 'US', hvac: 'HVAC', nemt: 'NEMT', 'home-services': 'Home Services' }
 const STATUS_LABEL = {
   importing: 'Importing', ready: 'Draft', invalid: 'Needs fixes', publishing: 'Publishing',
   sanity_published: 'SANITY_PUBLISHED', failed: 'Failed', deleted: 'Deleted from Sanity',
@@ -151,7 +153,7 @@ function renderPreview(job) {
   }
   const f = p.fields
   const rows = [
-    ['Title', f.title], ['Slug', f.slug], ['Region', f.region === 'us' ? 'US' : f.region === 'global' ? 'Global' : '—'],
+    ['Title', f.title], ['Slug', f.slug], ['Region', REGION_LABEL[f.region] || '—'],
     ['Blog URL', p.blogUrl], ['Sanity ID', p.sanityDocumentId], ['SEO title', `${f.seoTitle} (${f.seoTitle.length})`],
     ['SEO description', `${f.seoDescription} (${f.seoDescription.length})`], ['Excerpt', f.excerpt || '—'],
     ['Author', f.authorName], ['Category', f.categoryName], ['Template', templateText(p, f)],
@@ -271,7 +273,7 @@ async function loadHistory() {
     ...jobs.map((j) =>
       el('tr', {},
         el('td', { class: 't' }, el('button', { class: 'link', type: 'button', onclick: () => openJob(j.id) }, j.title), el('a', { href: j.docUrl, target: '_blank', rel: 'noopener' }, 'Google Doc')),
-        el('td', {}, j.region === 'us' ? 'US' : j.region === 'global' ? 'Global' : '—'),
+        el('td', {}, REGION_LABEL[j.region] || '—'),
         el('td', {}, j.slug || '—'),
         el('td', {}, j.sanityDocumentId || '—'),
         el('td', { class: 'url' }, j.blogUrl || '—'),

@@ -267,7 +267,7 @@ describe('live sitemap routes (hosted link checks)', () => {
     expect([...routes].sort()).toEqual(['/blog/', '/contact-us/', '/us/blog/'])
     fail = true
     expect(await get()).toBe(routes) // refresh failed → last good list
-    expect(calls).toBe(4)
+    expect(calls).toBe(10) // 5 region sitemap paths fetched per get() call, twice
 
     const cached = createLiveSiteRoutes({ siteOrigin: 'https://x.test', fetchImpl: async () => ({ ok: true, text: async () => xml('/a/') }) })
     const [r1, r2] = await Promise.all([cached(), cached()])

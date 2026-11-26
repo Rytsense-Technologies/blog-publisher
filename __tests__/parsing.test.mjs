@@ -148,6 +148,18 @@ describe('metadata, slug and URL rules', () => {
     expect(postUrl('https://rytsensetech.com/', 'us', 'my-post')).toBe('https://rytsensetech.com/us/blog/my-post/')
   })
 
+  it('generates the correct URL for each vertical region (HVAC, NEMT, Home Services)', () => {
+    expect(postUrl('https://rytsensetech.com', 'hvac', 'my-post')).toBe('https://rytsensetech.com/hvac/blog/my-post/')
+    expect(postUrl('https://rytsensetech.com', 'nemt', 'my-post')).toBe('https://rytsensetech.com/nemt/blog/my-post/')
+    expect(postUrl('https://rytsensetech.com', 'home-services', 'my-post')).toBe('https://rytsensetech.com/home-services/blog/my-post/')
+  })
+
+  it('accepts the vertical region names from the Doc header (any case)', () => {
+    expect(metaOf({ Region: 'HVAC' }).fields.region).toBe('hvac')
+    expect(metaOf({ Region: 'nemt' }).fields.region).toBe('nemt')
+    expect(metaOf({ Region: 'Home Services' }).fields.region).toBe('home-services')
+  })
+
   it('accepts a slug given as a full post URL', () => {
     expect(metaOf({ Slug: 'https://rytsensetech.com/us/blog/ai-radiology-billing-guide/' }).fields.slug).toBe('ai-radiology-billing-guide')
   })

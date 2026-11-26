@@ -11,8 +11,10 @@
 import { createClient } from '@sanity/client'
 import { PublisherError } from '../util/misc.mjs'
 
+const KNOWN_REGIONS = ['us', 'global', 'hvac', 'nemt', 'home-services']
+
 export function postDocumentId(region, slug) {
-  const prefix = region === 'us' ? 'post-us' : 'post-global'
+  const prefix = `post-${KNOWN_REGIONS.includes(region) ? region : 'global'}`
   return `${prefix}-${String(slug).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-')}`.slice(0, 128)
 }
 
