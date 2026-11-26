@@ -310,7 +310,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           // The request body is ignored: what gets deleted comes from the stored entry only.
           const result = await pipeline.deletePost(id, user)
           logger.info('delete requested', { job: id, user, kind: result.removed ? 'history' : 'sanity' })
-          return send(res, 200, result.removed ? { id, removed: true } : summarize(result))
+          return send(res, 200, result.removed ? { id, removed: true, ...(result.message ? { message: result.message } : {}) } : summarize(result))
         }
       }
       return send(res, 404, { error: 'Not found' })

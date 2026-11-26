@@ -571,7 +571,13 @@ export function createPipeline(deps) {
    * B. Has a sanityDocumentId: deletes ONLY that exact Sanity document (+ its draft),
    *    after confirming the live document's own _id/slug/region still match this
    *    entry (never by title alone). The entry is marked deleted only after Sanity
-   *    confirms the delete; any failure leaves the entry exactly as it was.
+   *    confirms the delete; any failure leaves the entry exactly as it was — EXCEPT
+   *    when the document is already gone (getFullPost() returns null): that is not a
+   *    failure to recover from, it is confirmation there is nothing left to delete in
+   *    Sanity, so the stale history entry is removed instead (same as Case A), without
+   *    ever calling sanity.deletePost(). Any other error from getFullPost() itself
+   *    (network/permission/etc.) is NOT treated as "missing" — it falls through to the
+   *    same restore-and-rethrow handling as every other failure below.
    *
    * Never deletes the original Google Doc, another history entry or another Sanity document.
    */
@@ -594,7 +600,16 @@ export function createPipeline(deps) {
     try {
       const docId = job.sanityDocumentId
       const existing = await deps.sanity.getFullPost(docId)
-      if (!existing) throw new PublisherError('This document no longer exists in Sanity (it may already be deleted).', { code: 'NOT_FOUND', status: 404 })
+      if (!existing) {
+        // Recovery, not failure: the Sanity document is already gone (e.g. deleted directly
+        // in Sanity Studio, outside the publisher). There is nothing left to delete there —
+        // remove the now-stale history entry the same way Case A does, with the same audit
+        // tombstone, instead of leaving the entry stuck forever on a delete that can never
+        // succeed.
+        await store.remove(id, { removedBy: user, reason: 'sanity-document-already-missing' })
+        logger.info('stale history entry removed (Sanity document already missing)', { job: id, docId, user })
+        return { id, removed: true, message: 'The Sanity document was already deleted outside the publisher. The stale history entry has been removed; no Sanity document was deleted by this action.' }
+      }
       if (existing._id !== docId || existing.slug?.current !== job.slug || existing.region !== job.region) {
         throw new PublisherError('The Sanity document no longer matches this history entry (its slug or region changed). Refusing to delete for safety — check it manually in Sanity Studio.', { code: 'IDENTITY_MISMATCH', status: 409 })
       }

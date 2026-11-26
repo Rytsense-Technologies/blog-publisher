@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
 import { doc, para, h, link as rawLink } from './fixtures/docs.mjs'
 import { setup, mockSiteRoutes } from './fixtures/mocks.mjs'
 
@@ -273,12 +275,15 @@ describe('Delete', () => {
     expect(t.docs.current).toBe(originalDoc) // untouched
   })
 
-  it('refuses to delete based on a mismatched identity (slug/region drifted from the history record)', async () => {
+  it('refuses to delete based on a mismatched identity (slug/region drifted from the history record), and does not remove the job', async () => {
     const { t, job } = await publishedSetup()
     const idx = t.sanity.docs.findIndex((d) => d._id === 'post-global-reupdate-test-post')
     t.sanity.docs[idx] = { ...t.sanity.docs[idx], slug: { current: 'a-completely-different-slug' } }
     await expect(t.pipeline.deletePost(job.id, 'ram')).rejects.toThrow(/no longer matches/i)
     expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+    const after = t.store.get(job.id)
+    expect(after.status).toBe('sanity_published') // unchanged — not removed, identity mismatch is never recovery
+    expect(after.sanityDocumentId).toBe(job.sanityDocumentId)
   })
 
   it('displays an error if deletion fails, and the history entry stays intact', async () => {
@@ -288,6 +293,37 @@ describe('Delete', () => {
     const after = t.store.get(job.id)
     expect(after.status).toBe('sanity_published') // unchanged — delete did not partially apply
     expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+  })
+
+  it('recovers when the Sanity document is already gone: removes the stale history entry instead of failing', async () => {
+    const { t, job } = await publishedSetup()
+    const idx = t.sanity.docs.findIndex((d) => d._id === job.sanityDocumentId)
+    t.sanity.docs.splice(idx, 1) // simulate deleting the doc directly in Sanity Studio, out-of-band
+    const deleteCallsBefore = t.sanity.calls.delete
+
+    const result = await t.pipeline.deletePost(job.id, 'ram')
+
+    expect(result).toMatchObject({ id: job.id, removed: true })
+    expect(result.message).toMatch(/already.*deleted|stale/i)
+    expect(t.store.get(job.id)).toBeNull() // the active job entry is gone
+    expect(t.sanity.calls.delete).toBe(deleteCallsBefore) // sanity.deletePost() was never called
+
+    await t.store.flush()
+    const onDisk = JSON.parse(fs.readFileSync(path.join(t.dir, 'jobs.json'), 'utf8'))
+    expect(onDisk.removedJobs.at(-1)).toMatchObject({ id: job.id, reason: 'sanity-document-already-missing', removedBy: 'ram' })
+  })
+
+  it('does NOT remove the entry when checking the Sanity document fails for another reason (network/permission error) — only a confirmed-missing document triggers recovery', async () => {
+    const { t, job } = await publishedSetup()
+    t.sanity.failGetFullPost = Object.assign(new Error('Sanity request timed out'), { code: 'SANITY_NETWORK_ERROR' })
+    const deleteCallsBefore = t.sanity.calls.delete
+
+    await expect(t.pipeline.deletePost(job.id, 'ram')).rejects.toThrow(/Sanity request timed out/)
+
+    const after = t.store.get(job.id)
+    expect(after.status).toBe('sanity_published') // unchanged — not treated as a missing document
+    expect(after.sanityDocumentId).toBe(job.sanityDocumentId)
+    expect(t.sanity.calls.delete).toBe(deleteCallsBefore)
   })
 
   it('refuses re-update for a job that was never published', async () => {

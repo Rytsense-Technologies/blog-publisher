@@ -19,6 +19,7 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
     failCreate: null,
     failUpload: null,
     failGetPublished: false,
+    failGetFullPost: null,
     failUpdate: null,
     failDelete: null,
     async findAuthor(name) {
@@ -56,6 +57,7 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
       return d ? { _id: d._id, title: d.title } : null
     },
     async getFullPost(id) {
+      if (s.failGetFullPost) throw s.failGetFullPost
       const d = docs.find((x) => x._id === id)
       return d ? JSON.parse(JSON.stringify(d)) : null
     },

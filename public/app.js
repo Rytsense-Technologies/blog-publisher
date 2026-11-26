@@ -352,9 +352,21 @@ $('reupdateApplyBtn').addEventListener('click', async () => {
 
 // ── Delete ────────────────────────────────────────────────────────────────
 let deleteJob = null
+// Tracks the auto-close timer for the recovery-success message below, so a timer scheduled for
+// one dialog instance can never fire against a dialog opened afterwards for a different job.
+let deleteRecoveryCloseTimer = null
+function clearDeleteRecoveryCloseTimer() {
+  clearTimeout(deleteRecoveryCloseTimer)
+  deleteRecoveryCloseTimer = null
+}
+// The native `close` event fires for every way the dialog can close (this timer, the Cancel
+// button, or the Escape key), so clearing it here covers all of them in one place.
+$('deleteDialog').addEventListener('close', clearDeleteRecoveryCloseTimer)
 
 function openDelete(job) {
+  clearDeleteRecoveryCloseTimer()
   deleteJob = job
+  $('deleteError').classList.remove('ok')
   $('deleteError').textContent = ''
   if (job.sanityDocumentId) {
     // Deletes the Sanity document (server re-checks its identity first).
@@ -385,11 +397,20 @@ $('deleteConfirmBtn').addEventListener('click', async () => {
   busy($('deleteConfirmBtn'), true, 'Deleting…')
   $('deleteError').textContent = ''
   try {
-    await api(`/api/blog/${deleteJob.id}/delete`, { method: 'POST' })
-    $('deleteDialog').close()
-    deleteJob = null
+    const result = await api(`/api/blog/${deleteJob.id}/delete`, { method: 'POST' })
     loadHistory()
+    deleteJob = null
+    if (result?.message) {
+      // Recovery path (e.g. the Sanity document was already gone): the dialog's own action
+      // succeeded, but it's worth the user seeing why in the same spot errors would show.
+      $('deleteError').classList.add('ok')
+      $('deleteError').textContent = result.message
+      deleteRecoveryCloseTimer = setTimeout(() => $('deleteDialog').close(), 2500)
+    } else {
+      $('deleteDialog').close()
+    }
   } catch (err) {
+    $('deleteError').classList.remove('ok')
     $('deleteError').textContent = err.message
   } finally {
     busy($('deleteConfirmBtn'), false, 'Delete Permanently')
