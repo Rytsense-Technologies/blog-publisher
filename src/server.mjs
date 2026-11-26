@@ -25,14 +25,13 @@ import { loadSiteRoutes, createLiveSiteRoutes } from './siteRoutes.mjs'
 // environment, and values already in the environment always win.
 loadEnv()
 const config = getConfig()
-
+// testing
 // Production safety: refuse to start with settings that would lose history or weaken sign-in.
 const problems = productionProblems(config)
 if (problems.length) {
   console.error(`\n  Blog publisher NOT started (production settings):\n${problems.map((p) => `   - ${p}`).join('\n')}\n  See tools/blog-publisher/DEPLOY-RENDER.md\n`)
   process.exit(1)
 }
-
 // The history directory must be writable before anything is accepted.
 try {
   fs.mkdirSync(config.dataDir, { recursive: true })
