@@ -74,6 +74,42 @@ describe('import + preview', () => {
     expect(job.status).toBe('failed')
     expect(job.stages.fetch.state).toBe('failed')
   })
+
+  it('records an analysis failure that happens AFTER parsing succeeded against the validate stage, not extraction — and keeps the original error', async () => {
+    const sanity = mockSanity()
+    sanity.findConflicts = async () => { throw new Error('Sanity conflict check timed out') }
+    const t = setup({ docJson: sampleBlogDoc(), sanity })
+    const job = await t.pipeline.importDoc(DOC_URL, 'ram')
+    expect(job.status).toBe('failed')
+    expect(job.lastError.message).toBe('Sanity conflict check timed out') // original error, untouched
+    expect(job.stages.extract.state).toBe('done') // parsing itself succeeded — not mislabelled
+    expect(job.stages.validate.state).toBe('failed')
+    expect(job.stages.validate.message).toBe('Sanity conflict check timed out')
+    expect(job.preview).toBeUndefined() // no preview was ever built
+  })
+
+  it('still reports the validate stage correctly, without losing or altering the error, when the thrown error is frozen (non-extensible)', async () => {
+    const sanity = mockSanity()
+    const frozenErr = Object.freeze(Object.assign(new Error('Sanity link lookup refused'), { code: 'SANITY_ERROR', recoverable: true }))
+    // sampleBlogDoc()'s body already contains an internal link, which buildLinkMap() resolves
+    // via findPostId() — exactly the call this test needs to fail.
+    sanity.findPostId = async () => { throw frozenErr }
+    const t = setup({ docJson: sampleBlogDoc(), sanity })
+    // Assigning a property to a frozen error throws in strict-mode ESM — importDoc() must not
+    // crash with that instead of handling the original error.
+    const job = await t.pipeline.importDoc(DOC_URL, 'ram')
+    expect(job.status).toBe('failed')
+    expect(job.lastError.message).toBe('Sanity link lookup refused') // original error, untouched
+    expect(job.lastError.code).toBe('SANITY_ERROR')
+    expect(job.stages.extract.state).toBe('done')
+    expect(job.stages.validate.state).toBe('failed')
+    expect(job.stages.validate.message).toBe('Sanity link lookup refused')
+    expect(Object.isFrozen(frozenErr)).toBe(true) // never mutated
+    expect(frozenErr.message).toBe('Sanity link lookup refused')
+    expect(frozenErr.code).toBe('SANITY_ERROR')
+    expect(frozenErr.recoverable).toBe(true)
+    expect('stage' in frozenErr).toBe(false) // no property was ever added to it
+  })
 })
 
 describe('publishing', () => {

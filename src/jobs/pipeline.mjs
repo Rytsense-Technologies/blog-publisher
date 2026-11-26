@@ -23,6 +23,16 @@ import { checkExistingPage } from '../siteCheck.mjs'
 import { renderPreviewHtml, renderFaqHtml, renderSidebarCtaHtml } from '../preview.mjs'
 import { PublisherError } from '../util/misc.mjs'
 
+// Associates a thrown error with which analysis stage was running when it escaped
+// analyzeDocument(), WITHOUT ever touching the error object itself — it must reach
+// runAnalysis()'s catch exactly as thrown (same message/code/recoverable, and this must also
+// work for a frozen/non-extensible Error, which a plain `err.stage = stage` assignment would
+// either silently fail to set or throw on, in strict-mode ESM). A WeakMap keyed by the error
+// object does this without mutation and without leaking (entries vanish once the error is
+// unreachable). Module-level so analyzeDocument() (which records it) and runAnalysis() (which
+// reads it, below) can both see it.
+const analysisFailureStage = new WeakMap()
+
 /**
  * Parses and checks a fetched Google Doc. Never writes anything.
  * deps: { format, siteOrigin, sanity, fetchImage, fetchImpl }
@@ -37,10 +47,26 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
   const errors = [...parts.errors, ...norm.errors, ...check.errors]
   const warnings = [...parts.warnings, ...norm.warnings, ...check.warnings]
 
+  // Any error that escapes one of these labelled blocks below is recorded (see
+  // analysisFailureStage above) against which kind of analysis work was in progress — ordinary
+  // parsing code above never goes through here, so a real parse-time throw still reports as
+  // today. runAnalysis() uses this to report a failure here against the 'validate' stage instead
+  // of mislabelling it as an 'extract' (parsing) failure — parsing already finished successfully
+  // by the time any of this runs.
+  const withStage = async (stage, fn) => {
+    try {
+      return await fn()
+    } catch (err) {
+      if (!analysisFailureStage.has(err)) analysisFailureStage.set(err, stage)
+      throw err
+    }
+  }
+
   // References (author, category) and duplicates — Sanity is the source of truth.
   let authorId = null
   let categoryId = null
   let conflicts = []
+  const tagIds = []
   const settle = async (fn) => {
     try {
       return await fn()
@@ -50,21 +76,23 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
       return null
     }
   }
-  if (fields.authorName) authorId = (await settle(() => deps.sanity.findAuthor(fields.authorName)))?._id || null
-  if (fields.categoryName) categoryId = (await settle(() => deps.sanity.findCategory(fields.categoryName)))?._id || null
-  if (fields.slug && fields.region) conflicts = (await deps.sanity.findConflicts(fields.region, fields.slug)) || []
-
-  // Tags are optional and never block publishing — an unmatched name is a warning, not an error.
-  const tagIds = []
-  for (const name of fields.tagNames || []) {
-    const tag = deps.sanity.findTagByName ? await deps.sanity.findTagByName(name) : null
-    if (tag) tagIds.push(tag._id)
-    else warnings.push(`Tag "${name}" was not found in Sanity and was skipped. Create it in the Studio first, or fix the spelling.`)
-  }
+  await withStage('lookup', async () => {
+    if (fields.authorName) authorId = (await settle(() => deps.sanity.findAuthor(fields.authorName)))?._id || null
+    if (fields.categoryName) categoryId = (await settle(() => deps.sanity.findCategory(fields.categoryName)))?._id || null
+    if (fields.slug && fields.region) conflicts = (await deps.sanity.findConflicts(fields.region, fields.slug)) || []
+    // Tags are optional and never block publishing — an unmatched name is a warning, not an error.
+    for (const name of fields.tagNames || []) {
+      const tag = deps.sanity.findTagByName ? await deps.sanity.findTagByName(name) : null
+      if (tag) tagIds.push(tag._id)
+      else warnings.push(`Tag "${name}" was not found in Sanity and was skipped. Create it in the Studio first, or fix the spelling.`)
+    }
+  })
 
   const blogUrl = fields.slug && fields.region ? postUrl(deps.siteOrigin, fields.region, fields.slug) : null
 
-  const links = await buildLinkMap(collectHrefs(parts), format, (region, slug) => deps.sanity.findPostId(region, slug), (await deps.siteRoutes) || null) // Set, or a Promise of one (live sitemaps)
+  const links = await withStage('links', async () =>
+    buildLinkMap(collectHrefs(parts), format, (region, slug) => deps.sanity.findPostId(region, slug), (await deps.siteRoutes) || null), // Set, or a Promise of one (live sitemaps)
+  )
   errors.push(...links.errors)
 
   // Internal-link quality checks (never block publishing — author awareness only).
@@ -86,17 +114,19 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
   let imageReport = []
   const imageItems = listImages(parts, fields)
   if (probe) {
-    imageReport = (await probeImages(imageItems, { fetchImage: deps.fetchImage })).map((r) => ({
-      label: r.item.label,
-      url: r.item.embedded ? '(embedded in Google Doc)' : r.item.url,
-      previewUrl: r.item.url,
-      alt: r.item.alt,
-      ok: r.ok,
-      error: r.error,
-      width: r.width,
-      height: r.height,
-      bytes: r.bytes,
-    }))
+    imageReport = await withStage('images', async () =>
+      (await probeImages(imageItems, { fetchImage: deps.fetchImage })).map((r) => ({
+        label: r.item.label,
+        url: r.item.embedded ? '(embedded in Google Doc)' : r.item.url,
+        previewUrl: r.item.url,
+        alt: r.item.alt,
+        ok: r.ok,
+        error: r.error,
+        width: r.width,
+        height: r.height,
+        bytes: r.bytes,
+      })),
+    )
     errors.push(...imageReport.filter((r) => !r.ok).map((r) => r.error))
   }
 
@@ -173,8 +203,17 @@ export function createPipeline(deps) {
     try {
       a = await analyzeDocument(docJson, deps)
     } catch (err) {
-      await store.stage(job.id, 'extract', 'failed', err.message)
-      await store.stage(job.id, 'validate', 'pending')
+      if (analysisFailureStage.has(err)) {
+        // Parsing itself already succeeded; the failure was in a later analysis step (a Sanity
+        // lookup, link resolution, or image probing — see analyzeDocument()'s withStage above),
+        // so report it against validate, not extraction. The original error (message, code,
+        // recoverable) is untouched — only which stage is marked failed changes.
+        await store.stage(job.id, 'extract', 'done')
+        await store.stage(job.id, 'validate', 'failed', err.message)
+      } else {
+        await store.stage(job.id, 'extract', 'failed', err.message)
+        await store.stage(job.id, 'validate', 'pending')
+      }
       throw err
     }
     await store.stage(job.id, 'extract', 'done', `${a.parts.body.length} blocks, ${a.parts.faqs.length} FAQs`)

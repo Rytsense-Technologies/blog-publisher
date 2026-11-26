@@ -136,8 +136,17 @@ function renderPreview(job) {
   if (job.errors?.length) probs.append(el('ul', { class: 'problems errors' }, el('strong', {}, `${job.errors.length} problem(s) — fix them in the Google Doc, then Re-validate`), job.errors.map((x) => el('li', {}, x))))
   if (job.warnings?.length) probs.append(el('ul', { class: 'problems warnings' }, el('strong', {}, 'Warnings (publishing is allowed)'), job.warnings.map((x) => el('li', {}, x))))
   if (!p) {
+    // Analysis failed before a preview could be built at all (see the error above, already
+    // shown via the problems panel / job error — not repeated here). Every section is cleared
+    // and shown as explicitly unavailable, rather than silently left blank or showing stale
+    // content from a previously viewed job.
     $('fields').replaceChildren()
-    $('content').replaceChildren(el('p', { class: 'muted' }, job.error || 'No preview.'))
+    $('content').replaceChildren(el('p', { class: 'muted' }, 'Preview unavailable.'))
+    $('images').replaceChildren(el('p', { class: 'muted' }, 'Preview unavailable.'))
+    $('sidebarCta').replaceChildren(el('p', { class: 'muted' }, 'Preview unavailable.'))
+    $('faqTitle').textContent = 'FAQs'
+    $('faqs').replaceChildren(el('p', { class: 'muted' }, 'Preview unavailable.'))
+    $('links').replaceChildren(el('li', { class: 'muted' }, 'Preview unavailable.'))
     return
   }
   const f = p.fields
