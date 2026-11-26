@@ -28,7 +28,7 @@ async function api(path, { method = 'GET', body } = {}) {
 }
 
 const STATUS_LABEL = {
-  importing: 'Importing', ready: 'Ready to publish', invalid: 'Needs fixes', publishing: 'Publishing',
+  importing: 'Importing', ready: 'Draft', invalid: 'Needs fixes', publishing: 'Publishing',
   sanity_published: 'SANITY_PUBLISHED', failed: 'Failed', deleted: 'Deleted from Sanity',
 }
 // Template row in the import preview: the Studio name, plus where it came from.
@@ -194,6 +194,10 @@ function renderStatus(job) {
   $('publishBtn').disabled = !(job.status === 'ready' || job.canRetryPublish)
   $('publishBtn').textContent = job.status === 'failed' ? 'Retry publish' : 'Publish'
   $('revalidateBtn').disabled = Boolean(job.sanityDocumentId) || job.status === 'publishing'
+  // A "draft" is just a 'ready' job the writer isn't publishing yet — it already sits in history
+  // under that status (shown as "Draft" there, see STATUS_LABEL) whether or not they click this;
+  // the button only gives them an explicit way to confirm that and return to the list.
+  $('saveDraftBtn').disabled = job.status !== 'ready'
   // Final state: the published document exists in Sanity. The website is built and deployed separately.
   const result = $('result')
   result.hidden = job.status !== 'sanity_published'
@@ -247,6 +251,17 @@ $('revalidateBtn').addEventListener('click', async () => {
   } finally {
     busy($('revalidateBtn'), false, 'Re-validate')
   }
+})
+
+// Nothing to send — a 'ready' job already persisted as-is the moment import/validation
+// finished. This just confirms that to the writer and takes them back to history, where it's
+// already listed under the "Draft" status (see STATUS_LABEL above).
+$('saveDraftBtn').addEventListener('click', () => {
+  clearInterval(pollTimer)
+  currentJobId = null
+  $('jobArea').hidden = true
+  loadHistory()
+  $('history').scrollIntoView({ behavior: 'smooth', block: 'start' })
 })
 
 // ── History ───────────────────────────────────────────────────────────────
