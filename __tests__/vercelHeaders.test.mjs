@@ -69,8 +69,8 @@ describe('vercel.json headers (H1: static assets get the same security headers a
       { source: '/format', destination: '/api/index' },
     ])
     expect(vercelConfig.functions).toEqual({
-      'api/index.mjs': { maxDuration: 60, includeFiles: '{config/**,DOC-FORMAT.md}' },
-      'api/inngest.mjs': { maxDuration: 60, includeFiles: '{config/**,DOC-FORMAT.md}' },
+      'api/index.mjs': { maxDuration: 60, includeFiles: '{config/**,DOC-FORMAT.md}', excludeFiles: '.env' },
+      'api/inngest.mjs': { maxDuration: 60, includeFiles: '{config/**,DOC-FORMAT.md}', excludeFiles: '.env' },
     })
   })
 

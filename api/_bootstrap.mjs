@@ -5,7 +5,7 @@
  * history merge, the "mark interrupted jobs failed on restart" sweep). Prefixed with `_` so
  * Vercel does not turn this file into its own API route.
  */
-import { loadEnv, loadDocFormat, getConfig, productionProblems } from '../src/config.mjs'
+import { loadDocFormat, getConfig, productionProblems } from '../src/config.mjs'
 import { createLogger } from '../src/util/log.mjs'
 import { createDocsClient } from '../src/google/docsClient.mjs'
 import { createSanityGateway } from '../src/sanity/sanityGateway.mjs'
@@ -15,9 +15,8 @@ import { createPipeline } from '../src/jobs/pipeline.mjs'
 import { loadSiteRoutes, createLiveSiteRoutes } from '../src/siteRoutes.mjs'
 
 export function bootstrap() {
-  // No .env file on Vercel (env vars are already set in the project's dashboard), but loadEnv()
-  // is a harmless no-op when the file doesn't exist.
-  loadEnv()
+  // Vercel functions use dashboard-configured environment variables only — never a local .env
+  // file. (A bundled .env would otherwise leak development-only values like PUBLISHER_HOST.)
   const config = getConfig()
   // Fail loudly and immediately on a cold start rather than misbehaving confusingly later —
   // every invocation of this function logs the same clear reason until it's fixed.
