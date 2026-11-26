@@ -8,3 +8,8 @@
 # Runtime history/log (on Render: the persistent disk, PUBLISHER_DATA_DIR)
 data/
 node_modules/
+
+.vercel
+.env
+.env.local
+.env.*.local
