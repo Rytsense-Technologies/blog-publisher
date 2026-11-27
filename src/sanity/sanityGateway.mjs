@@ -176,5 +176,23 @@ export function createSanityGateway(settings, { client } = {}) {
     async deletePost(id) {
       return wrap('document deletion', () => client.transaction().delete(id).delete(`drafts.${id}`).commit())
     },
+
+    /**
+     * Moves a published post to a new region. The document ID encodes region+slug (see
+     * postDocumentId), so a region change can't be a patch — it creates `newDoc` under its new
+     * ID and deletes `oldId` (plus its draft) in one Sanity transaction, so this can never
+     * half-succeed (both happen, or neither does).
+     */
+    async migratePost(oldId, newDoc) {
+      try {
+        return await client.transaction().create(newDoc).delete(oldId).delete(`drafts.${oldId}`).commit()
+      } catch (err) {
+        const status = err?.statusCode || err?.response?.statusCode
+        if (status === 409) {
+          throw new PublisherError(`A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`, { code: 'DUPLICATE', status: 409 })
+        }
+        return wrap('region migration', () => Promise.reject(err))
+      }
+    },
   }
 }

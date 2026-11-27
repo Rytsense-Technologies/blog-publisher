@@ -302,6 +302,7 @@ function resetReupdateDialog() {
   $('reupdateProblems').replaceChildren()
   $('reupdateDiff').replaceChildren()
   $('reupdateSidebarCta').replaceChildren()
+  $('reupdateError').classList.remove('ok')
   $('reupdateError').textContent = ''
   busy($('reupdateFetchBtn'), false, 'Yes, Fetch Latest Content')
   busy($('reupdateApplyBtn'), false, 'Update Existing Blog')
@@ -366,9 +367,17 @@ $('reupdateApplyBtn').addEventListener('click', async () => {
   busy($('reupdateApplyBtn'), true, 'Updating…')
   $('reupdateError').textContent = ''
   try {
-    await api(`/api/blog/${reupdateJob.id}/reupdate/apply`, { method: 'POST' })
-    closeReupdate()
+    const result = await api(`/api/blog/${reupdateJob.id}/reupdate/apply`, { method: 'POST' })
     loadHistory()
+    if (result?.message) {
+      // Region changed — the post moved to a new URL; show the .htaccess line to add by hand
+      // (this tool never writes to the website repo) instead of silently closing the dialog.
+      $('reupdateError').classList.add('ok')
+      $('reupdateError').textContent = result.message
+      reupdateJob = null
+    } else {
+      closeReupdate()
+    }
   } catch (err) {
     $('reupdateError').textContent = err.message
   } finally {

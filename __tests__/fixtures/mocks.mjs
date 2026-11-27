@@ -12,7 +12,7 @@ export const format = loadDocFormat()
 
 export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pichandi' }], categories = [{ _id: 'cat-rcm', title: 'RCM' }], posts = [] } = {}) {
   const docs = [...posts]
-  const calls = { create: 0, upload: 0, update: 0, delete: 0 }
+  const calls = { create: 0, upload: 0, update: 0, delete: 0, migrate: 0 }
   const s = {
     docs,
     calls,
@@ -22,6 +22,7 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
     failGetFullPost: null,
     failUpdate: null,
     failDelete: null,
+    failMigrate: null,
     async findAuthor(name) {
       const m = authors.filter((a) => a.name.toLowerCase() === name.toLowerCase())
       if (m.length !== 1) throw new PublisherError(`Author "${name}" was not found in Sanity.`, { code: 'AUTHOR_NOT_FOUND' })
@@ -80,6 +81,19 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
         if (docs[i]._id === id || docs[i]._id === `drafts.${id}`) docs.splice(i, 1)
       }
       return { deleted: before !== docs.length }
+    },
+    /** Fake of sanityGateway's migratePost: create the new doc, then remove the old one — same
+     * all-or-nothing contract the real Sanity transaction gives (here, just sequential since
+     * nothing in the fake can fail partway on its own). */
+    async migratePost(oldId, newDoc) {
+      calls.migrate++
+      if (s.failMigrate) throw s.failMigrate
+      if (docs.some((d) => d._id === newDoc._id)) throw new PublisherError(`A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`, { code: 'DUPLICATE', status: 409 })
+      docs.push({ ...newDoc, _createdAt: new Date().toISOString() })
+      for (let i = docs.length - 1; i >= 0; i--) {
+        if (docs[i]._id === oldId || docs[i]._id === `drafts.${oldId}`) docs.splice(i, 1)
+      }
+      return newDoc
     },
   }
   return s

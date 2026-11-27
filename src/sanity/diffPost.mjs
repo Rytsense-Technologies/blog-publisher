@@ -18,6 +18,9 @@ export function diffPost(existing, analyzed) {
 
   const rows = [
     row('title', 'Title', existing.title, f.title),
+    // Allowed to change (unlike slug): applyReupdate moves the post to a new Sanity document ID
+    // and a new URL when this changes — see regionChangeRedirectRule in parse/meta.mjs.
+    row('region', 'Region', existing.region ?? null, f.region),
     row('excerpt', 'Excerpt', existing.excerpt ?? null, f.excerpt || null),
     row('seoTitle', 'SEO Title', existing.seo?.seoTitle ?? null, f.seoTitle),
     row('seoDescription', 'SEO Description', existing.seo?.seoDescription ?? null, f.seoDescription),

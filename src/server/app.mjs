@@ -303,7 +303,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         if (action === 'reupdate/apply' && req.method === 'POST') {
           await limit('publish', user)
           const updated = await pipeline.applyReupdate(id, user)
-          return send(res, 200, summarize(updated))
+          return send(res, 200, { ...summarize(updated), ...(updated.message ? { message: updated.message } : {}) })
         }
         if (action === 'delete' && req.method === 'POST') {
           await limit('publish', user)

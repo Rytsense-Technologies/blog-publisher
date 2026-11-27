@@ -27,6 +27,19 @@ export function postUrl(siteOrigin, region, slug) {
   return `${origin}${REGION_BLOG_PATH[region] || '/blog/'}${slug}/`
 }
 
+/**
+ * The exact Apache .htaccess RewriteRule to redirect a post's old URL to its new one after a
+ * Re-update changes its region — same convention already used by hand in the website's
+ * public/.htaccess (see its "US blog posts moved to global" block). This tool never writes to
+ * the website repo; it only hands back the line for a human to paste in there.
+ */
+export function regionChangeRedirectRule(siteOrigin, oldRegion, newRegion, slug) {
+  const origin = String(siteOrigin).replace(/\/+$/, '')
+  const oldPath = (REGION_BLOG_PATH[oldRegion] || '/blog/').slice(1)
+  const newPath = REGION_BLOG_PATH[newRegion] || '/blog/'
+  return `RewriteRule ^${oldPath}${slug}/?$ ${origin}${newPath}${slug}/ [R=301,L]`
+}
+
 function pickAlias(value, aliases) {
   const v = String(value || '').trim().toLowerCase()
   for (const [key, list] of Object.entries(aliases)) {

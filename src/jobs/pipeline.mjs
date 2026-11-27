@@ -12,7 +12,7 @@
 import { extractDocumentId, canonicalDocUrl } from '../google/docUrl.mjs'
 import { extractElements } from '../parse/extract.mjs'
 import { parseBlogDocument } from '../parse/blogDoc.mjs'
-import { normalizeMeta, postUrl } from '../parse/meta.mjs'
+import { normalizeMeta, postUrl, regionChangeRedirectRule } from '../parse/meta.mjs'
 import { validateDraft } from '../validate.mjs'
 import { collectHrefs, buildLinkMap, toPortableText } from '../convert/portableText.mjs'
 import { listImages, probeImages, processImages } from '../images/imageProcessor.mjs'
@@ -484,13 +484,26 @@ export function createPipeline(deps) {
       const docJson = await fetchDoc(job.documentId)
       const a = await analyzeDocument(docJson, deps)
       const errors = [...a.errors]
+      const warnings = [...a.warnings]
       if (a.fields.slug && a.fields.slug !== job.slug) {
         errors.unshift(
           `The Doc's Slug ("${a.fields.slug}") no longer matches the published slug ("${job.slug}"). Re-update never changes the slug or URL — fix the Slug line in the Doc back to "${job.slug}", or change the slug directly in Sanity Studio instead.`,
         )
       }
+      // Region CAN change (unlike slug) — applyReupdate moves the post to a new Sanity document
+      // and a new URL. a.conflicts was just looked up for the Doc's region+slug (see
+      // analyzeDocument), so when the region is changing it tells us whether the destination is
+      // actually free; when it isn't changing, a.conflicts is just this job's own document.
       if (a.fields.region && a.fields.region !== job.region) {
-        errors.unshift(`The Doc's Region ("${a.fields.region}") no longer matches the published region ("${job.region}"). Re-update never changes the region.`)
+        if (a.conflicts.length) {
+          errors.unshift(
+            `Can't move this post to region "${a.fields.region}": a post already exists there with this slug (${a.conflicts.map((c) => c._id).join(', ')}). Change the Slug, or fix the Region line back to "${job.region}".`,
+          )
+        } else {
+          warnings.unshift(
+            `Region is changing from "${job.region}" to "${a.fields.region}". Applying this moves the post to ${a.blogUrl} — the old URL (${postUrl(deps.siteOrigin, job.region, job.slug)}) will stop working until a redirect is added for it.`,
+          )
+        }
       }
       const diff = diffPost(existing, a)
       restored = true
@@ -501,7 +514,7 @@ export function createPipeline(deps) {
           fetchedBy: user,
           revisionId: docJson.revisionId || null,
           errors: [...new Set(errors)],
-          warnings: a.warnings,
+          warnings,
           diff,
           preview: a.preview,
         },
@@ -556,7 +569,13 @@ export function createPipeline(deps) {
         fail(err.message, err.code)
       }
       if (a.fields.slug !== job.slug) fail(`The Doc's Slug no longer matches the published slug ("${job.slug}"). Re-update does not change the slug.`, 'SLUG_CHANGED')
-      if (a.fields.region !== job.region) fail(`The Doc's Region no longer matches the published region ("${job.region}"). Re-update does not change the region.`, 'REGION_CHANGED')
+      const regionChanged = a.fields.region !== job.region
+      // Region CAN change (unlike slug) — see fetchForReupdate above. a.conflicts was just looked
+      // up for the Doc's (possibly new) region+slug; when the region is changing, a non-empty
+      // result means a different post already occupies the destination, so this must not proceed.
+      if (regionChanged && a.conflicts.length) {
+        fail(`Can't move this post to region "${a.fields.region}": a post already exists there with this slug (${a.conflicts.map((c) => c._id).join(', ')}).`, 'DUPLICATE')
+      }
       if (a.errors.length) fail(a.errors[0], 'INVALID')
 
       const existing = await deps.sanity.getFullPost(job.sanityDocumentId)
@@ -568,13 +587,24 @@ export function createPipeline(deps) {
       const pt = toPortableText(a.parts, { linkMap: a.linkMap, images: imgs.bodyImages })
       if (pt.errors.length) fail(pt.errors.join(' · '), 'CONVERT_FAILED')
 
+      // When the region changed, buildPostDocument already computed doc._id from the NEW
+      // region+slug (see postDocumentId) — different from job.sanityDocumentId.
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
 
       // Template: a Template line in the Doc wins (Default clears the field, like every
-      // default post); no Template line leaves the post's current template as it is.
+      // default post); no Template line leaves the post's current template as it is. Only
+      // relevant to the in-place patch below — migratePost creates `doc` fresh, so there is
+      // nothing stale on it to unset.
       const unset = a.fields.templateFromDoc && a.fields.templateVariant === 'default' && existing.templateVariant ? ['templateVariant'] : []
+      // Snapshot before store.update() below — for the JSON store, `job` is the SAME object the
+      // store holds internally, so that call mutates `job.region` in place too; reading it after
+      // would silently report the new region as both the "from" and "to" value.
+      const oldRegion = job.region
       try {
-        await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
+        // A region change can't be a patch — the document ID itself changes (it encodes
+        // region+slug) — so it moves to a new document instead (see sanityGateway.migratePost).
+        if (regionChanged) await deps.sanity.migratePost(job.sanityDocumentId, doc)
+        else await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
       } catch (err) {
         fail(err.message, err.code)
       }
@@ -582,14 +612,22 @@ export function createPipeline(deps) {
       const updated = await store.update(id, {
         status: priorStatus,
         title: a.fields.title,
+        region: a.fields.region,
+        sanityDocumentId: doc._id,
         blogUrl: a.blogUrl,
         pendingUpdate: null,
         lastUpdatedAt: new Date().toISOString(),
         lastUpdatedBy: user,
         updateHistory: [...(job.updateHistory || []), { at: new Date().toISOString(), by: user, status: 'applied' }],
       })
-      logger.info('blog re-updated', { job: id, docId: job.sanityDocumentId, user })
-      return updated
+      logger.info('blog re-updated', { job: id, docId: doc._id, user, regionChanged })
+      // The old URL isn't touched automatically — this tool never writes to the website repo
+      // (where public/.htaccess lives) — so the exact redirect line to add by hand is handed
+      // back here instead, the same way the website's own existing region-change redirects
+      // were written (see public/.htaccess's "US blog posts moved to global" block).
+      return regionChanged
+        ? { ...updated, message: `Region changed from "${oldRegion}" to "${a.fields.region}". The post moved to ${a.blogUrl} — add this to the website's public/.htaccess so the old URL redirects there: ${regionChangeRedirectRule(deps.siteOrigin, oldRegion, a.fields.region, job.slug)}` }
+        : updated
     } catch (err) {
       await store.update(id, {
         status: priorStatus,

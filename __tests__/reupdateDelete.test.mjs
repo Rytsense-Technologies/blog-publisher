@@ -251,6 +251,90 @@ describe('Re-update — applying the update', () => {
   })
 })
 
+function regionChangedDoc({ region = 'HVAC', revisionId = 'rev-2' } = {}) {
+  return doc(
+    [
+      para('Title: Original Title'),
+      para('Slug: reupdate-test-post'),
+      para(`Region: ${region}`),
+      para('SEO Title: Original SEO Title | Rytsense'),
+      para('SEO Description: A description long enough to pass the 110-160 character SEO guidance check for these scenario tests, padded out.'),
+      para('Author: Ramkumar Pichandi'),
+      para('Category: RCM'),
+      para('Banner Image URL: https://res.cloudinary.com/demo/image/upload/banner.png'),
+      para('Banner Image Alt: A banner'),
+      para('Content'),
+      h(2, 'Section one'),
+      para('Original paragraph content.'),
+    ],
+    { revisionId },
+  )
+}
+
+describe('Re-update — changing the region', () => {
+  it('allows the region to change: shown as a warning (not an error), with the new URL and a Region row in the diff', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = regionChangedDoc()
+    const fetched = await t.pipeline.fetchForReupdate(job.id, 'ram')
+    expect(fetched.pendingUpdate.errors).toEqual([])
+    expect(fetched.pendingUpdate.warnings.join(' ')).toMatch(/Region is changing from "global" to "hvac".*hvac\/blog\/reupdate-test-post/)
+    const regionRow = fetched.pendingUpdate.diff.rows.find((r) => r.field === 'region')
+    expect(regionRow).toMatchObject({ before: 'global', after: 'hvac', changed: true })
+    expect(t.sanity.calls.migrate).toBe(0) // nothing written yet
+  })
+
+  it('applies a region change by moving the post to a new Sanity document, and returns the .htaccess line to add', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = regionChangedDoc()
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+
+    const result = await t.pipeline.applyReupdate(job.id, 'ram')
+    expect(t.sanity.calls.migrate).toBe(1)
+    expect(t.sanity.calls.update).toBe(0) // moved, not patched in place
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeUndefined()
+
+    const moved = t.sanity.docs.find((d) => d._id === 'post-hvac-reupdate-test-post')
+    expect(moved).toBeTruthy()
+    expect(moved.region).toBe('hvac')
+    expect(moved.slug.current).toBe('reupdate-test-post')
+
+    expect(result.region).toBe('hvac')
+    expect(result.sanityDocumentId).toBe('post-hvac-reupdate-test-post')
+    expect(result.blogUrl).toBe('https://rytsensetech.com/hvac/blog/reupdate-test-post/')
+    expect(result.message).toMatch(/Region changed from "global" to "hvac"/)
+    expect(result.message).toContain('RewriteRule ^blog/reupdate-test-post/?$ https://rytsensetech.com/hvac/blog/reupdate-test-post/ [R=301,L]')
+
+    const stored = t.store.get(job.id)
+    expect(stored.region).toBe('hvac')
+    expect(stored.sanityDocumentId).toBe('post-hvac-reupdate-test-post')
+    expect(stored.updateHistory.at(-1)).toMatchObject({ by: 'ram', status: 'applied' })
+  })
+
+  it('flags a region-change conflict at fetch time, blocking Apply', async () => {
+    const { t, job } = await publishedSetup()
+    t.sanity.docs.push({ _id: 'post-hvac-reupdate-test-post', _type: 'post', title: "Someone else's post", region: 'hvac', slug: { current: 'reupdate-test-post' }, _createdAt: new Date().toISOString() })
+    t.docs.current = regionChangedDoc()
+    const fetched = await t.pipeline.fetchForReupdate(job.id, 'ram')
+    expect(fetched.pendingUpdate.errors.join(' ')).toMatch(/already exists there/)
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/Fix the problems/i)
+    expect(t.sanity.calls.migrate).toBe(0)
+  })
+
+  it('re-checks for a conflict at Apply time too, refusing if one appeared after the fetch', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = regionChangedDoc()
+    await t.pipeline.fetchForReupdate(job.id, 'ram') // destination was free at fetch time
+    t.sanity.docs.push({ _id: 'post-hvac-reupdate-test-post', _type: 'post', title: "Someone else's post", region: 'hvac', slug: { current: 'reupdate-test-post' }, _createdAt: new Date().toISOString() })
+
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toThrow(/already exists there/)
+    expect(t.sanity.calls.migrate).toBe(0)
+    const stored = t.store.get(job.id)
+    expect(stored.region).toBe('global')
+    expect(stored.sanityDocumentId).toBe('post-global-reupdate-test-post')
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+  })
+})
+
 describe('Delete', () => {
   it('requires a final explicit confirmation action (a direct call) and deletes only the exact selected document', async () => {
     const { t, job } = await publishedSetup()
