@@ -43,6 +43,18 @@ function templateText(p, f) {
 const pill = (status) => el('span', { class: `pill ${status}` }, STATUS_LABEL[status] || status)
 const fmt = (iso) => (iso ? new Date(iso).toLocaleString() : '—')
 
+// ── Password visibility toggle ──────────────────────────────────────────────
+const EYE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"/><circle cx="12" cy="12" r="3"/></svg>'
+const EYE_OFF_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19M14.12 14.12a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/></svg>'
+$('togglePassword').innerHTML = EYE_ICON
+$('togglePassword').addEventListener('click', () => {
+  const shown = $('loginPassword').type === 'text'
+  $('loginPassword').type = shown ? 'password' : 'text'
+  $('togglePassword').innerHTML = shown ? EYE_ICON : EYE_OFF_ICON
+  $('togglePassword').setAttribute('aria-label', shown ? 'Show password' : 'Hide password')
+  $('togglePassword').setAttribute('aria-pressed', String(!shown))
+})
+
 // ── Session ───────────────────────────────────────────────────────────────
 function showLogin() {
   $('scopeInfo').hidden = true

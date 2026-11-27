@@ -18,11 +18,20 @@
     <div class="notice info" id="scopeInfo" hidden><strong>Publishes to Sanity only.</strong> Publish creates the blog post as a published document in Sanity (production dataset) and shows its Sanity ID and blog URL. The website is built and deployed separately; this tool does not deploy it.</div>
 
     <!-- Sign in -->
-    <section class="card narrow" id="loginCard" hidden>
-      <h2>Sign in</h2>
+    <section class="card narrow login-card" id="loginCard" hidden>
+      <div class="login-head">
+        <span class="login-logo">R</span>
+        <h2>Sign in</h2>
+        <p class="muted">Access the Blog Publisher dashboard</p>
+      </div>
       <form id="loginForm" class="stack">
         <label>Name <input name="name" autocomplete="username" required></label>
-        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <label>Password
+          <span class="pw-field">
+            <input name="password" id="loginPassword" type="password" autocomplete="current-password" required>
+            <button class="pw-toggle" id="togglePassword" type="button" aria-label="Show password" aria-pressed="false"></button>
+          </span>
+        </label>
         <button class="btn primary" type="submit">Sign in</button>
         <p class="error" id="loginError" role="alert"></p>
       </form>
