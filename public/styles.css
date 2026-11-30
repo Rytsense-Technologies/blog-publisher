@@ -114,6 +114,9 @@ input:focus { outline: 2px solid var(--brand); outline-offset: 1px; }
 .result small { color: var(--muted); }
 .history td.url { font-size: 12px; overflow-wrap: anywhere; max-width: 240px; }
 .table-wrap { overflow-x: auto; }
+#sanityImportDetails summary { font-size: 18px; cursor: pointer; margin-bottom: 4px; }
+#sanityImportDetails summary strong { font-weight: 700; }
+#sanityImportDetails[open] summary { margin-bottom: 12px; }
 .history { width: 100%; border-collapse: collapse; font-size: 13px; }
 .history th, .history td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .history th { color: var(--muted); font-weight: 600; }

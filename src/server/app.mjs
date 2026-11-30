@@ -129,10 +129,15 @@ export function summarize(job) {
     updateHistory: job.updateHistory || [],
     deletedAt: job.deletedAt || null,
     deletedBy: job.deletedBy || null,
+    importedFromSanity: Boolean(job.importedFromSanity),
+    // Sanity block types the importer had no Doc grammar for (see fromPortableText.mjs) —
+    // never silently dropped: their text was still written into the Doc as a flagged paragraph,
+    // this just lets the dashboard call attention to it.
+    unsupportedContent: job.unsupportedContent || null,
   }
 }
 
-export function createApp({ config, auth, pipeline, store, docs, logger, inngest, createLimiter = createRateLimiter }) {
+export function createApp({ config, auth, pipeline, store, docs, logger, inngest, createLimiter = createRateLimiter, sanityImport }) {
   const limits = {
     login: createLimiter({ limit: 10, windowMs: 15 * 60000 }),
     // Per account name, independent of the (forgeable) forwarded address.
@@ -263,6 +268,22 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 200, { jobs: (await store.list()).slice(0, 200).map(summarize) })
       }
 
+      if (url.pathname === '/api/sanity/posts' && req.method === 'GET') {
+        if (!sanityImport) throw new PublisherError('Sanity import is not configured.', { status: 503 })
+        const region = url.searchParams.get('region') || ''
+        const search = url.searchParams.get('search') || ''
+        const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0)
+        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20))
+        return send(res, 200, await sanityImport.listPosts({ region, search, offset, limit }))
+      }
+      if (url.pathname === '/api/sanity/import' && req.method === 'POST') {
+        if (!sanityImport) throw new PublisherError('Sanity import is not configured.', { status: 503 })
+        await limit('import', user)
+        const { sanityId } = await readJson(req)
+        const job = await sanityImport.importFromSanity(String(sanityId || ''), user)
+        return send(res, 200, summarize(job))
+      }
+
       const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete)$/)
       if (m) {
         const [, id, action] = m
@@ -310,7 +331,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           // The request body is ignored: what gets deleted comes from the stored entry only.
           const result = await pipeline.deletePost(id, user)
           logger.info('delete requested', { job: id, user, kind: result.removed ? 'history' : 'sanity' })
-          return send(res, 200, result.removed ? { id, removed: true, ...(result.message ? { message: result.message } : {}) } : summarize(result))
+          return send(res, 200, result.removed ? { id, removed: true, ...(result.message ? { message: result.message } : {}) } : { ...summarize(result), ...(result.message ? { message: result.message } : {}) })
         }
       }
       return send(res, 404, { error: 'Not found' })

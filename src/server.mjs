@@ -17,6 +17,7 @@ import { createStore } from './jobs/storeFactory.mjs'
 import { inngest } from './inngest/client.mjs'
 import { importPendingHistory } from './jobs/importHistory.mjs'
 import { createPipeline } from './jobs/pipeline.mjs'
+import { createSanityImport } from './jobs/sanityImport.mjs'
 import { createAuth } from './server/auth.mjs'
 import { createApp } from './server/app.mjs'
 import { loadSiteRoutes, createLiveSiteRoutes } from './siteRoutes.mjs'
@@ -80,6 +81,7 @@ const pipeline = createPipeline({
     return liveRoutes ? liveRoutes() : loadSiteRoutes()
   },
 })
+const sanityImport = createSanityImport({ store, sanity, docs, format, config, logger })
 const auth = createAuth(config)
 
 // Jobs interrupted by a restart or deploy: anything still running is marked failed. Retry is safe:
@@ -93,7 +95,7 @@ for (const job of await store.list()) {
   }
 }
 
-const server = http.createServer(createApp({ config, auth, pipeline, store, docs, logger, inngest }))
+const server = http.createServer(createApp({ config, auth, pipeline, store, docs, logger, inngest, sanityImport }))
 server.headersTimeout = 30000
 server.listen(config.port, config.host, () => {
   console.log(`\n  Rytsense blog publisher → http://${config.host}:${config.port}${config.production ? ' (production)' : ''}\n`)

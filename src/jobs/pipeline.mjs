@@ -701,7 +701,11 @@ export function createPipeline(deps) {
         deletedDocumentId: docId,
       })
       logger.info('blog deleted', { job: id, docId, user })
-      return updated
+      // The website is a static export (pages are built once and manually uploaded — see
+      // docs/knowledge/redirects-deploy.md in the website repo) — deleting the Sanity document
+      // never removes an already-built page, so the live URL keeps answering until the website
+      // is rebuilt and redeployed. Never claim a 404 that hasn't actually happened yet.
+      return { ...updated, message: 'The Sanity document was deleted. The live URL will keep returning its current page until the website is rebuilt and redeployed — this tool does not do that.' }
     } catch (err) {
       // The delete didn't go through — restore the exact pre-claim snapshot so the entry stays
       // byte-for-byte as it was, not just logically unchanged.

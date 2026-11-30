@@ -87,6 +87,10 @@ export function getConfig(env = process.env) {
       clientEmail: env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '',
       // Keys pasted into .env usually carry literal "\n" sequences.
       privateKey: (env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n'),
+      // Shared Drive the Sanity-import feature creates new Docs in (service accounts have no
+      // Drive storage quota of their own). Optional: only that one feature needs it, and it
+      // throws its own clear error (DRIVE_NOT_CONFIGURED) when missing — see docsClient.mjs.
+      sharedDriveId: env.GOOGLE_SHARED_DRIVE_ID || '',
     },
     sanity: {
       projectId: env.SANITY_PROJECT_ID || 'qpte1dkr',

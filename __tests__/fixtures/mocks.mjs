@@ -10,7 +10,7 @@ import { silentLogger } from '../../src/util/log.mjs'
 
 export const format = loadDocFormat()
 
-export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pichandi' }], categories = [{ _id: 'cat-rcm', title: 'RCM' }], posts = [] } = {}) {
+export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pichandi' }], categories = [{ _id: 'cat-rcm', title: 'RCM' }], tags = [], posts = [] } = {}) {
   const docs = [...posts]
   const calls = { create: 0, upload: 0, update: 0, delete: 0, migrate: 0 }
   const s = {
@@ -39,6 +39,32 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
     async findConflicts(region, slug) {
       const id = `post-${region}-${slug}`
       return docs.filter((d) => (d.region === region && d.slug?.current === slug) || d._id === id || d._id === `drafts.${id}`).map((d) => ({ _id: d._id, title: d.title, _createdAt: d._createdAt }))
+    },
+    /** Read-only discovery for the "Import existing Sanity posts" picker — see sanityGateway.listPosts. */
+    async listPosts({ region = '', search = '', offset = 0, limit = 20 } = {}) {
+      let items = docs.filter((d) => !d._id.startsWith('drafts.'))
+      if (region) items = items.filter((d) => d.region === region)
+      if (search) items = items.filter((d) => (d.title || '').toLowerCase().includes(search.toLowerCase()))
+      items = [...items].sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''))
+      const total = items.length
+      const page = items.slice(offset, offset + limit).map((d) => ({ _id: d._id, title: d.title, region: d.region, slug: d.slug?.current, publishedAt: d.publishedAt, _updatedAt: d._updatedAt }))
+      return { items: page, total }
+    },
+    async getAuthorName(id) {
+      return authors.find((a) => a._id === id)?.name || null
+    },
+    async getCategoryName(id) {
+      return categories.find((c) => c._id === id)?.title || null
+    },
+    async getTagNames(ids) {
+      return (ids || []).map((id) => tags.find((t) => t._id === id)?.title).filter(Boolean)
+    },
+    async getPostRef(id) {
+      const d = docs.find((x) => x._id === id)
+      return d ? { region: d.region, slug: d.slug?.current } : null
+    },
+    async getAssetUrl(ref) {
+      return ref ? `https://cdn.sanity.io/images/project/dataset/${ref}.png` : null
     },
     async uploadImage(buf, { filename }) {
       calls.upload++
@@ -128,13 +154,83 @@ export function mockFetch() {
   return fn
 }
 
-export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchImage(), fetchImpl = mockFetch(), siteRoutes = null } = {}) {
+export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchImage(), fetchImpl = mockFetch(), siteRoutes = null, docsWriter = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'))
   const store = createJobStore(dir)
-  const docs = { current: docJson, async getDocument() { return docs.current } }
+  // docsWriter (see mockDocsWriter() below) is only merged in when a test asks for it, so every
+  // other test's `docs` object keeps its exact original shape ({ current, getDocument }) — some
+  // tests assert on that shape directly as proof no Drive/Docs write capability was touched.
+  const docs = { current: docJson, async getDocument() { return docs.current }, ...(docsWriter || {}) }
   const config = { siteOrigin: 'https://rytsensetech.com' }
   const pipeline = createPipeline({ docs, sanity, fetchImage, format, config, store, logger: silentLogger, siteOrigin: 'https://rytsensetech.com', fetchImpl, pollMs: 1, siteRoutes })
   return { pipeline, store, sanity, docs, fetchImpl, config, dir }
+}
+
+/**
+ * In-memory stand-in for the Google Drive/Docs *write* side (createDocument/batchUpdate/
+ * getDocumentStructure — see src/google/docsClient.mjs and src/google/docWriter.mjs). Not a
+ * faithful Docs API clone: it only tracks enough state (a running end-of-document index, and
+ * one fake table's cell start indices per insertTable) for docWriter's own index bookkeeping
+ * to be exercised and asserted against — every request it's asked to apply is also recorded
+ * verbatim in `batches` for direct assertions.
+ */
+export function mockDocsWriter() {
+  const batches = []
+  const docsCreated = []
+  let nextId = 1
+  let endIndex = 1
+  let lastTable = null
+
+  function applyOne(req) {
+    if (req.insertText) endIndex += req.insertText.text.length
+    else if (req.deleteContentRange) endIndex -= req.deleteContentRange.range.endIndex - req.deleteContentRange.range.startIndex
+    else if (req.insertTable) {
+      const { rows, columns, location } = req.insertTable
+      let idx = location.index + 1
+      const cellStarts = []
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < columns; c++) {
+          cellStarts.push({ r, c, startIndex: idx })
+          idx += 2
+        }
+      }
+      lastTable = { startIndex: location.index, rows, columns, cellStarts }
+      endIndex = idx + 1
+    }
+  }
+
+  return {
+    batches,
+    docsCreated,
+    async createDocument({ title }) {
+      const id = `doc-${nextId++}`
+      docsCreated.push({ id, title })
+      return id
+    },
+    async batchUpdate(documentId, requests) {
+      batches.push({ documentId, requests })
+      for (const r of requests) applyOne(r)
+      return {}
+    },
+    async getDocumentStructure() {
+      const content = []
+      if (endIndex > 1) content.push({ startIndex: 1, endIndex, paragraph: {} })
+      if (lastTable) {
+        content.push({
+          startIndex: lastTable.startIndex,
+          endIndex,
+          table: {
+            tableRows: Array.from({ length: lastTable.rows }, (_, r) => ({
+              tableCells: Array.from({ length: lastTable.columns }, (_, c) => ({
+                content: [{ startIndex: lastTable.cellStarts.find((cs) => cs.r === r && cs.c === c).startIndex }],
+              })),
+            })),
+          },
+        })
+      }
+      return { body: { content } }
+    },
+  }
 }
 
 /** A small, realistic Set of site paths for internal-link / CTA destination tests. */

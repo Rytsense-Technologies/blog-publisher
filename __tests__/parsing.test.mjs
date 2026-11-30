@@ -35,7 +35,7 @@ describe('Google Docs API client', () => {
     const [h1, c] = jwt.split('.')
     expect(JSON.parse(Buffer.from(h1, 'base64url'))).toEqual({ alg: 'RS256', typ: 'JWT' })
     const claims = JSON.parse(Buffer.from(c, 'base64url'))
-    expect(claims).toMatchObject({ iss: 'bot@x.iam.gserviceaccount.com', scope: 'https://www.googleapis.com/auth/documents.readonly', iat: 1000, exp: 4600 })
+    expect(claims).toMatchObject({ iss: 'bot@x.iam.gserviceaccount.com', scope: 'https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive.file', iat: 1000, exp: 4600 })
   })
   it('exchanges the JWT for a token, then fetches the document', async () => {
     const calls = []

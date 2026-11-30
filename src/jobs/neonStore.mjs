@@ -153,6 +153,11 @@ export function createNeonJobStore(sql) {
       const rows = await sql`SELECT payload FROM publisher_jobs ORDER BY created_at DESC`
       return rows.map((r) => r.payload)
     },
+    /** The one history row mapped to this Sanity document id, or null — the duplicate-import check. */
+    async findBySanityId(sanityId) {
+      const rows = await sql`SELECT payload FROM publisher_jobs WHERE payload->>'sanityDocumentId' = ${sanityId} LIMIT 1`
+      return rows[0] ? rows[0].payload : null
+    },
     // Every write above is already durable (HTTP round trip to Neon committed before it resolves).
     flush: () => Promise.resolve(),
   }

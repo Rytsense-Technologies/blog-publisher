@@ -12,6 +12,7 @@ import { createSanityGateway } from '../src/sanity/sanityGateway.mjs'
 import { safeFetchImage } from '../src/images/safeFetch.mjs'
 import { createStore } from '../src/jobs/storeFactory.mjs'
 import { createPipeline } from '../src/jobs/pipeline.mjs'
+import { createSanityImport } from '../src/jobs/sanityImport.mjs'
 import { loadSiteRoutes, createLiveSiteRoutes } from '../src/siteRoutes.mjs'
 
 export function bootstrap() {
@@ -51,6 +52,7 @@ export function bootstrap() {
       return liveRoutes ? liveRoutes() : loadSiteRoutes()
     },
   })
+  const sanityImport = createSanityImport({ store, sanity, docs, format, config, logger })
 
-  return { config, format, logger, docs, sanity, fetchImage, store, pipeline }
+  return { config, format, logger, docs, sanity, fetchImage, store, pipeline, sanityImport }
 }

@@ -138,6 +138,10 @@ export function createJobStore(dataDir) {
     list() {
       return Object.values(data.jobs).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     },
+    /** The one history row mapped to this Sanity document id, or null — the duplicate-import check. */
+    findBySanityId(sanityId) {
+      return Object.values(data.jobs).find((j) => j.sanityDocumentId === sanityId) || null
+    },
     flush: () => writing,
   }
 }

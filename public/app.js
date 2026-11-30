@@ -132,6 +132,93 @@ $('importForm').addEventListener('submit', async (e) => {
   }
 })
 
+// ── Import existing Sanity posts ─────────────────────────────────────────────
+const SANITY_PAGE_SIZE = 20
+let sanityOffset = 0
+let sanityTotal = 0
+let sanityRows = []
+const sanitySelected = new Set()
+
+function updateSanityImportBtn() {
+  $('sanityImportSelectedBtn').textContent = `Import selected (${sanitySelected.size})`
+  $('sanityImportSelectedBtn').disabled = sanitySelected.size === 0
+}
+
+function renderSanityPosts() {
+  $('sanitySelectAll').checked = false
+  $('sanityPosts').replaceChildren(
+    ...sanityRows.map((p) =>
+      el('tr', {},
+        el('td', {}, el('input', { type: 'checkbox', checked: sanitySelected.has(p._id), onchange: (e) => {
+          if (e.target.checked) sanitySelected.add(p._id)
+          else sanitySelected.delete(p._id)
+          updateSanityImportBtn()
+        } })),
+        el('td', {}, p.title || '—'),
+        el('td', {}, REGION_LABEL[p.region] || p.region || '—'),
+        el('td', {}, p.slug || '—'),
+        el('td', {}, p._id),
+        el('td', {}, fmt(p.publishedAt)),
+        el('td', { id: `sanityStatus-${p._id}` }, ''),
+      ),
+    ),
+  )
+  if (!sanityRows.length) $('sanityPosts').append(el('tr', {}, el('td', { colspan: 7, class: 'muted' }, 'No posts found.')))
+  const page = Math.floor(sanityOffset / SANITY_PAGE_SIZE) + 1
+  const pages = Math.max(1, Math.ceil(sanityTotal / SANITY_PAGE_SIZE))
+  $('sanityPageInfo').textContent = `Page ${page} of ${pages} (${sanityTotal} post${sanityTotal === 1 ? '' : 's'})`
+  $('sanityPrevPage').disabled = sanityOffset === 0
+  $('sanityNextPage').disabled = sanityOffset + SANITY_PAGE_SIZE >= sanityTotal
+}
+
+async function loadSanityPosts() {
+  const params = new URLSearchParams({ region: $('sanityRegionFilter').value, search: $('sanitySearch').value.trim(), offset: String(sanityOffset), limit: String(SANITY_PAGE_SIZE) })
+  const { items, total } = await api(`/api/sanity/posts?${params}`)
+  sanityRows = items
+  sanityTotal = total
+  renderSanityPosts()
+}
+
+$('sanityImportDetails').addEventListener('toggle', () => {
+  if ($('sanityImportDetails').open && !sanityRows.length) loadSanityPosts().catch((err) => { $('sanityImportMsg').textContent = `✗ ${err.message}` })
+})
+$('sanitySearchBtn').addEventListener('click', () => { sanityOffset = 0; loadSanityPosts().catch((err) => { $('sanityImportMsg').textContent = `✗ ${err.message}` }) })
+$('sanityRegionFilter').addEventListener('change', () => { sanityOffset = 0; loadSanityPosts().catch((err) => { $('sanityImportMsg').textContent = `✗ ${err.message}` }) })
+$('sanityPrevPage').addEventListener('click', () => { sanityOffset = Math.max(0, sanityOffset - SANITY_PAGE_SIZE); loadSanityPosts() })
+$('sanityNextPage').addEventListener('click', () => { sanityOffset += SANITY_PAGE_SIZE; loadSanityPosts() })
+$('sanitySelectAll').addEventListener('change', (e) => {
+  for (const p of sanityRows) if (e.target.checked) sanitySelected.add(p._id); else sanitySelected.delete(p._id)
+  renderSanityPosts()
+  updateSanityImportBtn()
+})
+
+$('sanityImportSelectedBtn').addEventListener('click', async () => {
+  const ids = [...sanitySelected]
+  const btn = $('sanityImportSelectedBtn')
+  busy(btn, true, `Importing 0/${ids.length}…`)
+  $('sanityImportMsg').textContent = ''
+  let ok = 0
+  let failed = 0
+  for (const [i, id] of ids.entries()) {
+    const cell = document.getElementById(`sanityStatus-${id}`)
+    if (cell) cell.textContent = 'Importing…'
+    try {
+      await api('/api/sanity/import', { method: 'POST', body: { sanityId: id } })
+      if (cell) cell.textContent = '✓ Imported'
+      sanitySelected.delete(id)
+      ok++
+    } catch (err) {
+      if (cell) cell.textContent = `✗ ${err.message}`
+      failed++
+    }
+    busy(btn, true, `Importing ${i + 1}/${ids.length}…`)
+  }
+  $('sanityImportMsg').textContent = `Imported ${ok} post(s)${failed ? `, ${failed} failed — see the Status column above` : ''}.`
+  busy(btn, false)
+  updateSanityImportBtn()
+  loadHistory()
+})
+
 // ── Job view ──────────────────────────────────────────────────────────────
 async function openJob(id) {
   currentJobId = id

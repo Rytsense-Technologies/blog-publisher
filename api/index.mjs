@@ -16,8 +16,8 @@ import { createApp } from '../src/server/app.mjs'
 import { createLimiterFactory } from '../src/server/rateLimitFactory.mjs'
 import { inngest } from '../src/inngest/client.mjs'
 
-const { config, logger, docs, store, pipeline } = bootstrap()
+const { config, logger, docs, store, pipeline, sanityImport } = bootstrap()
 const auth = createAuth(config)
 const createLimiter = createLimiterFactory()
 
-export default createApp({ config, auth, pipeline, store, docs, logger, inngest, createLimiter })
+export default createApp({ config, auth, pipeline, store, docs, logger, inngest, createLimiter, sanityImport })

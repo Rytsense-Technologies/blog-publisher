@@ -50,6 +50,39 @@
         <p class="hint" id="importMsg" role="status"></p>
       </section>
 
+      <!-- Import existing Sanity posts -->
+      <section class="card">
+        <details id="sanityImportDetails">
+          <summary><strong>Import existing Sanity posts</strong></summary>
+          <p class="muted">Posts already published in Sanity without going through this tool have no Google Doc, so Re-update and Delete can't work on them. Pick posts below to generate a Doc for each and add it to the history table.</p>
+          <div class="row">
+            <select id="sanityRegionFilter" aria-label="Region filter">
+              <option value="">All regions</option>
+              <option value="global">Global</option>
+              <option value="us">US</option>
+              <option value="hvac">HVAC</option>
+              <option value="nemt">NEMT</option>
+              <option value="home-services">Home Services</option>
+            </select>
+            <input id="sanitySearch" type="search" placeholder="Search by title…" aria-label="Search by title">
+            <button class="btn" id="sanitySearchBtn" type="button">Search</button>
+          </div>
+          <div class="table-wrap">
+            <table class="history">
+              <thead><tr><th><input type="checkbox" id="sanitySelectAll" aria-label="Select all"></th><th>Title</th><th>Region</th><th>Slug</th><th>Sanity ID</th><th>Published</th><th>Status</th></tr></thead>
+              <tbody id="sanityPosts"></tbody>
+            </table>
+          </div>
+          <div class="actions">
+            <button class="btn" id="sanityPrevPage" type="button">Previous</button>
+            <span class="muted" id="sanityPageInfo"></span>
+            <button class="btn" id="sanityNextPage" type="button">Next</button>
+            <button class="btn primary" id="sanityImportSelectedBtn" type="button">Import selected (0)</button>
+          </div>
+          <p class="hint" id="sanityImportMsg" role="status"></p>
+        </details>
+      </section>
+
       <!-- Preview + status -->
       <div class="grid" id="jobArea" hidden>
         <section class="card">

@@ -113,6 +113,51 @@ export function createSanityGateway(settings, { client } = {}) {
       )
     },
 
+    /**
+     * Published posts for the "Import existing Sanity posts" picker — read-only, paginated,
+     * optionally filtered by region and/or a title search. Never includes drafts.
+     */
+    async listPosts({ region = '', search = '', offset = 0, limit = 20 } = {}) {
+      const filter = `_type == "post" && !(_id in path("drafts.**"))` +
+        (region ? ` && region == $region` : '') +
+        (search ? ` && title match $search + "*"` : '')
+      const params = { region, search, offset, end: offset + limit }
+      const [items, total] = await Promise.all([
+        wrap('post listing', () =>
+          client.fetch(
+            `*[${filter}] | order(publishedAt desc) [$offset...$end]{ _id, title, region, "slug": slug.current, publishedAt, _updatedAt }`,
+            params,
+          ),
+        ),
+        wrap('post count', () => client.fetch(`count(*[${filter}])`, params)),
+      ])
+      return { items, total }
+    },
+
+    /** Reverse lookups used to put real names back into a regenerated Google Doc (see fromPortableText.mjs). */
+    async getAuthorName(id) {
+      if (!id) return null
+      return wrap('author lookup', () => client.fetch(`*[_id == $id][0].name`, { id }))
+    },
+    async getCategoryName(id) {
+      if (!id) return null
+      return wrap('category lookup', () => client.fetch(`*[_id == $id][0].title`, { id }))
+    },
+    async getTagNames(ids) {
+      if (!ids?.length) return []
+      return wrap('tag lookup', () => client.fetch(`*[_id in $ids].title`, { ids }))
+    },
+    /** region + slug for a post id — used to turn an internalLink markDef back into a real URL. */
+    async getPostRef(id) {
+      if (!id) return null
+      return wrap('post ref lookup', () => client.fetch(`*[_id == $id][0]{ region, "slug": slug.current }`, { id }))
+    },
+    /** The CDN URL for an uploaded image asset — used to write an "Image:" line for a regenerated Doc. */
+    async getAssetUrl(assetRef) {
+      if (!assetRef) return null
+      return wrap('asset lookup', () => client.fetch(`*[_id == $id][0].url`, { id: assetRef }))
+    },
+
     async uploadImage(buffer, { filename, contentType }) {
       const asset = await wrap('image upload', () => client.assets.upload('image', buffer, { filename, contentType }))
       return asset._id
