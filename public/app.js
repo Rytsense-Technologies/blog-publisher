@@ -55,6 +55,32 @@ $('togglePassword').addEventListener('click', () => {
   $('togglePassword').setAttribute('aria-pressed', String(!shown))
 })
 
+// ── Sidebar views ───────────────────────────────────────────────────────────
+const VIEWS = ['history', 'drafts', 'publish', 'sanity']
+function showView(name) {
+  if (!VIEWS.includes(name)) name = 'history'
+  for (const v of document.querySelectorAll('[data-view]')) v.hidden = v.dataset.view !== name
+  for (const b of document.querySelectorAll('[data-nav]')) {
+    const on = b.dataset.nav === name
+    b.classList.toggle('active', on)
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current')
+  }
+  if (name === 'sanity') $('sanityImportDetails').open = true
+  if (location.hash !== `#${name}`) history.replaceState(null, '', `#${name}`)
+  window.scrollTo({ top: 0 })
+}
+for (const b of document.querySelectorAll('[data-nav]')) b.addEventListener('click', () => showView(b.dataset.nav))
+
+// Blog URL cell: show the readable path as a link, full URL on hover.
+function urlCell(href) {
+  if (!href) return '—'
+  let host = ''
+  let path = href
+  try { const u = new URL(href); host = u.host; path = u.pathname || '/' } catch { /* not absolute — show as-is */ }
+  return el('a', { class: 'url-link', href, target: '_blank', rel: 'noopener', title: href },
+    el('span', { class: 'url-path' }, path), host ? el('span', { class: 'url-host' }, host) : null)
+}
+
 // ── Session ───────────────────────────────────────────────────────────────
 function showLogin() {
   $('scopeInfo').hidden = true
@@ -75,6 +101,7 @@ async function boot() {
   $('app').hidden = false
   $('who').hidden = false
   $('whoName').textContent = s.user
+  showView(location.hash.slice(1))
   loadHistory()
 }
 
@@ -219,9 +246,38 @@ $('sanityImportSelectedBtn').addEventListener('click', async () => {
   loadHistory()
 })
 
+// The Doc's URL already belongs to a post made outside this tool (e.g. in Sanity Studio).
+// Publishing never overwrites it, so offer to link this Doc to that post; the actual change
+// then goes through Re-update, which shows a diff and needs confirmation.
+function linkExistingPanel(job) {
+  const id = job.conflicts[0]._id.replace(/^drafts\./, '')
+  const title = job.conflicts.find((c) => c.title)?.title || id
+  const msg = el('p', { class: 'error', role: 'alert' })
+  const btn = el('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    busy(btn, true, 'Linking…')
+    msg.textContent = ''
+    try {
+      const linked = await api(`/api/blog/${job.id}/link-existing`, { method: 'POST' })
+      loadHistory()
+      await openJob(job.id)
+      if (linked.message) { $('importMsg').textContent = `✓ ${linked.message}` }
+      openReupdate(linked)
+    } catch (err) {
+      msg.textContent = err.message
+      busy(btn, false, 'Update the existing post with this Doc')
+    }
+  } }, 'Update the existing post with this Doc')
+  return el('div', { class: 'link-existing' },
+    el('strong', {}, 'This URL already belongs to an existing post'),
+    el('p', {}, `“${title}” (${id}) was created outside the publisher. If this Doc is meant to replace that post's content, link them. Nothing changes in Sanity until you review the differences and click “Update Existing Blog”. If it's a different post, change the Slug in the Doc and Re-validate instead.`),
+    el('div', { class: 'actions' }, btn),
+    msg)
+}
+
 // ── Job view ──────────────────────────────────────────────────────────────
 async function openJob(id) {
   currentJobId = id
+  showView('publish')
   $('jobArea').hidden = false
   const job = await api(`/api/blog/${id}/preview`)
   renderPreview(job)
@@ -236,6 +292,7 @@ function renderPreview(job) {
   probs.replaceChildren()
   if (job.errors?.length) probs.append(el('ul', { class: 'problems errors' }, el('strong', {}, `${job.errors.length} problem(s) — fix them in the Google Doc, then Re-validate`), job.errors.map((x) => el('li', {}, x))))
   if (job.warnings?.length) probs.append(el('ul', { class: 'problems warnings' }, el('strong', {}, 'Warnings (publishing is allowed)'), job.warnings.map((x) => el('li', {}, x))))
+  if (job.conflicts?.length && !job.sanityDocumentId) probs.append(linkExistingPanel(job))
   if (!p) {
     // Analysis failed before a preview could be built at all (see the error above, already
     // shown via the problems panel / job error — not repeated here). Every section is cleared
@@ -362,34 +419,119 @@ $('saveDraftBtn').addEventListener('click', () => {
   currentJobId = null
   $('jobArea').hidden = true
   loadHistory()
-  $('history').scrollIntoView({ behavior: 'smooth', block: 'start' })
+  showView('drafts')
 })
 
 // ── History ───────────────────────────────────────────────────────────────
-async function loadHistory() {
-  const { jobs } = await api('/api/blog/history')
+// Drafts = imported but never published (STATUS_LABEL shows 'ready' as "Draft").
+const DRAFT_STATUSES = new Set(['ready', 'invalid'])
+let allJobs = []
+const historyState = { q: '', status: '', sort: 'newest' }
+const statusText = (j) => STATUS_LABEL[j.status] || j.status || ''
+const regionText = (j) => REGION_LABEL[j.region] || j.region || ''
+const time = (iso) => (iso ? Date.parse(iso) || 0 : 0)
+const SORTS = {
+  newest: (a, b) => time(b.lastUpdatedAt || b.publishedAt || b.createdAt) - time(a.lastUpdatedAt || a.publishedAt || a.createdAt),
+  oldest: (a, b) => time(a.createdAt) - time(b.createdAt),
+  'url-asc': (a, b) => (!a.blogUrl) - (!b.blogUrl) || (a.blogUrl || '').localeCompare(b.blogUrl || ''),
+  'url-desc': (a, b) => (!a.blogUrl) - (!b.blogUrl) || (b.blogUrl || '').localeCompare(a.blogUrl || ''),
+  'status-asc': (a, b) => statusText(a).localeCompare(statusText(b)) || SORTS.newest(a, b),
+  'status-desc': (a, b) => statusText(b).localeCompare(statusText(a)) || SORTS.newest(a, b),
+  'region-asc': (a, b) => (!a.region) - (!b.region) || regionText(a).localeCompare(regionText(b)) || SORTS.newest(a, b),
+  'region-desc': (a, b) => (!a.region) - (!b.region) || regionText(b).localeCompare(regionText(a)) || SORTS.newest(a, b),
+  'title-asc': (a, b) => (a.title || '').localeCompare(b.title || ''),
+}
+const matches = (j, q) => !q || [j.title, j.slug, j.blogUrl, j.sanityDocumentId, REGION_LABEL[j.region], statusText(j), j.createdBy]
+  .some((v) => v && String(v).toLowerCase().includes(q))
+
+function rowActions(j) {
+  return el('td', { class: 'actions' },
+    j.canRetryPublish ? el('button', { class: 'btn small', type: 'button', onclick: () => openJob(j.id) }, 'Open & retry') : null,
+    j.canReupdate ? el('button', { class: 'btn small', type: 'button', onclick: () => openReupdate(j) }, 'Re-update') : null,
+    j.canDelete ? el('button', { class: 'btn small danger', type: 'button', onclick: () => openDelete(j) }, 'Delete') : null,
+  )
+}
+const titleCell = (j) => el('td', { class: 't' }, el('button', { class: 'link', type: 'button', onclick: () => openJob(j.id) }, j.title),
+  j.slug ? el('span', { class: 'slug' }, j.slug) : null,
+  el('a', { href: j.docUrl, target: '_blank', rel: 'noopener' }, 'Google Doc'))
+const emptyRow = (cols, text) => el('tr', {}, el('td', { colspan: cols, class: 'muted' }, text))
+
+function renderHistory() {
+  const { q, status, sort } = historyState
+  const rows = allJobs
+    .filter((j) => (!status || j.status === status) && matches(j, q))
+    .sort(SORTS[sort] || SORTS.newest)
   $('history').replaceChildren(
-    ...jobs.map((j) =>
+    ...rows.map((j) =>
       el('tr', {},
-        el('td', { class: 't' }, el('button', { class: 'link', type: 'button', onclick: () => openJob(j.id) }, j.title), el('a', { href: j.docUrl, target: '_blank', rel: 'noopener' }, 'Google Doc')),
+        titleCell(j),
         el('td', {}, REGION_LABEL[j.region] || '—'),
-        el('td', {}, j.slug || '—'),
-        el('td', {}, j.sanityDocumentId || '—'),
-        el('td', { class: 'url' }, j.blogUrl || '—'),
         el('td', {}, pill(j.status === 'deleted' ? 'deleted' : j.status), j.error ? el('div', { class: 'error' }, j.error) : null),
+        el('td', { class: 'url' }, urlCell(j.blogUrl)),
+        el('td', { class: 'id' }, j.sanityDocumentId ? el('code', { title: j.sanityDocumentId }, j.sanityDocumentId) : '—'),
         el('td', {}, fmt(j.createdAt), el('br'), el('small', {}, j.createdBy || '')),
         el('td', {}, fmt(j.publishedAt)),
         el('td', {}, j.lastUpdatedAt ? [fmt(j.lastUpdatedAt), el('br'), el('small', {}, j.lastUpdatedBy || '')] : j.deletedAt ? [el('small', {}, `Deleted ${fmt(j.deletedAt)} by ${j.deletedBy || ''}`)] : '—'),
-        el('td', { class: 'actions' },
-          j.canRetryPublish ? el('button', { class: 'btn small', type: 'button', onclick: () => openJob(j.id) }, 'Open & retry') : null,
-          j.canReupdate ? el('button', { class: 'btn small', type: 'button', onclick: () => openReupdate(j) }, 'Re-update') : null,
-          j.canDelete ? el('button', { class: 'btn small danger', type: 'button', onclick: () => openDelete(j) }, 'Delete') : null,
-        ),
+        rowActions(j),
       ),
     ),
   )
-  if (!jobs.length) $('history').append(el('tr', {}, el('td', { colspan: 10, class: 'muted' }, 'Nothing published yet.')))
+  if (!rows.length) $('history').append(emptyRow(9, allJobs.length ? 'No entries match your search or filter.' : 'Nothing published yet.'))
+  $('historyResultInfo').textContent = rows.length === allJobs.length ? `${allJobs.length} entries` : `Showing ${rows.length} of ${allJobs.length}`
+  for (const th of document.querySelectorAll('th[data-sort]')) {
+    const key = th.dataset.sort
+    const dir = sort === `${key}-asc` ? 'ascending' : sort === `${key}-desc` ? 'descending' : 'none'
+    th.setAttribute('aria-sort', dir)
+  }
 }
+
+function renderDrafts() {
+  const q = $('draftSearch').value.trim().toLowerCase()
+  const drafts = allJobs.filter((j) => DRAFT_STATUSES.has(j.status))
+  const rows = drafts.filter((j) => matches(j, q)).sort(SORTS.newest)
+  $('drafts').replaceChildren(
+    ...rows.map((j) =>
+      el('tr', {},
+        titleCell(j),
+        el('td', {}, REGION_LABEL[j.region] || '—'),
+        el('td', {}, pill(j.status), j.error ? el('div', { class: 'error' }, j.error) : null),
+        el('td', {}, fmt(j.createdAt), el('br'), el('small', {}, j.createdBy || '')),
+        el('td', {}, j.lastUpdatedAt ? [fmt(j.lastUpdatedAt), el('br'), el('small', {}, j.lastUpdatedBy || '')] : '—'),
+        el('td', { class: 'actions' },
+          el('button', { class: 'btn small primary', type: 'button', onclick: () => openJob(j.id) }, 'Open & publish'),
+          j.canDelete ? el('button', { class: 'btn small danger', type: 'button', onclick: () => openDelete(j) }, 'Delete') : null),
+      ),
+    ),
+  )
+  if (!rows.length) $('drafts').append(emptyRow(6, drafts.length ? 'No drafts match your search.' : 'No drafts. Imported blogs you save as a draft show up here.'))
+  const n = drafts.length || ''
+  $('draftsCount').textContent = n
+  $('navDraftsCount').textContent = n
+}
+
+async function loadHistory() {
+  const { jobs } = await api('/api/blog/history')
+  allJobs = jobs
+  renderHistory()
+  renderDrafts()
+  $('historyCount').textContent = jobs.length || ''
+  $('navHistoryCount').textContent = jobs.length || ''
+}
+$('historySearch').addEventListener('input', (e) => { historyState.q = e.target.value.trim().toLowerCase(); renderHistory() })
+$('historyStatus').addEventListener('change', (e) => { historyState.status = e.target.value; renderHistory() })
+$('historySort').addEventListener('change', (e) => { historyState.sort = e.target.value; renderHistory() })
+for (const th of document.querySelectorAll('th[data-sort]')) {
+  const toggle = () => {
+    const key = th.dataset.sort
+    historyState.sort = historyState.sort === `${key}-asc` ? `${key}-desc` : `${key}-asc`
+    $('historySort').value = historyState.sort
+    renderHistory()
+  }
+  th.addEventListener('click', toggle)
+  th.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle() } })
+}
+$('draftSearch').addEventListener('input', renderDrafts)
+$('refreshDrafts').addEventListener('click', loadHistory)
 $('refreshHistory').addEventListener('click', loadHistory)
 
 // ── Re-update ─────────────────────────────────────────────────────────────

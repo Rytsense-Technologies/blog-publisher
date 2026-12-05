@@ -18,11 +18,20 @@ Writers: see [DOC-FORMAT.md](DOC-FORMAT.md). It is also served by the dashboard 
 
 ## Setup (one time)
 
-1. **Google service account**
-   - Google Cloud console → create (or pick) a project → enable **Google Docs API**.
-   - IAM → Service accounts → Create → Keys → Add key → JSON.
-   - Put `client_email` in `GOOGLE_SERVICE_ACCOUNT_EMAIL` and `private_key` in `GOOGLE_PRIVATE_KEY`. Keep the key in double quotes, with `\n` left as is.
-   - Writers share each blog Doc with that email as **Viewer**.
+1. **Google account (OAuth 2.0, not a service account)**
+   - A service account cannot create files in a regular (non-Workspace) My Drive — Google
+     rejects it with "Service Accounts do not have storage quota". This connects as a real
+     Google account instead.
+   - Google Cloud console → enable **Google Docs API** and **Google Drive API** → Credentials →
+     Create credentials → OAuth client ID → Application type "Desktop app". Put the Client ID
+     and Client secret in `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET`.
+   - Run `npm run google-oauth-setup` once: it opens a browser for you to sign in with the
+     Google account the publisher should use, then prints a refresh token — paste that into
+     `GOOGLE_OAUTH_REFRESH_TOKEN`.
+   - New Docs (from "Import existing Sanity posts") are created in a "Rytsense Blog Publisher"
+     folder in that account's My Drive automatically — no sharing step needed for those. A
+     hand-written Doc pasted into "Import a blog" just needs to be in (or shared with) that same
+     account.
 2. **Sanity token**
    - sanity.io/manage → project `qpte1dkr` → API → Tokens → add a token with **Editor** permission.
    - Put it in `SANITY_WRITE_TOKEN`.

@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "hash-password": "node scripts/hash-password.mjs",
+    "google-oauth-setup": "node scripts/google-oauth-setup.mjs",
     "migrate-history": "node scripts/migrate-history.mjs",
     "cleanup-rate-limits": "node scripts/cleanup-rate-limits.mjs",
     "test": "vitest run",
@@ -24,9 +25,9 @@
   "devDependencies": {
     "vitest": "^5.1.1"
   },
-"overrides": {
-  "inngest": {
-    "zod": "$zod"
+  "overrides": {
+    "inngest": {
+      "zod": "$zod"
+    }
   }
-}
 }

@@ -84,13 +84,12 @@ export function getConfig(env = process.env) {
     //   off  = no destination check
     siteRoutes: ['repo', 'live', 'off'].includes(env.PUBLISHER_SITE_ROUTES) ? env.PUBLISHER_SITE_ROUTES : production ? 'live' : 'repo',
     google: {
-      clientEmail: env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '',
-      // Keys pasted into .env usually carry literal "\n" sequences.
-      privateKey: (env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n'),
-      // Shared Drive the Sanity-import feature creates new Docs in (service accounts have no
-      // Drive storage quota of their own). Optional: only that one feature needs it, and it
-      // throws its own clear error (DRIVE_NOT_CONFIGURED) when missing — see docsClient.mjs.
-      sharedDriveId: env.GOOGLE_SHARED_DRIVE_ID || '',
+      // OAuth 2.0 user authentication (not a service account): this account has no Google
+      // Workspace, and service accounts cannot create files in a regular My Drive at all. A
+      // one-time browser consent (scripts/google-oauth-setup.mjs) produces these three values.
+      oauthClientId: env.GOOGLE_OAUTH_CLIENT_ID || '',
+      oauthClientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET || '',
+      oauthRefreshToken: env.GOOGLE_OAUTH_REFRESH_TOKEN || '',
     },
     sanity: {
       projectId: env.SANITY_PROJECT_ID || 'qpte1dkr',
@@ -110,8 +109,9 @@ export function getConfig(env = process.env) {
 /** Names of the settings that are missing for each integration (shown on the dashboard, never the values). */
 export function missingSettings(config) {
   const missing = []
-  if (!config.google.clientEmail) missing.push('GOOGLE_SERVICE_ACCOUNT_EMAIL')
-  if (!config.google.privateKey) missing.push('GOOGLE_PRIVATE_KEY')
+  if (!config.google.oauthClientId) missing.push('GOOGLE_OAUTH_CLIENT_ID')
+  if (!config.google.oauthClientSecret) missing.push('GOOGLE_OAUTH_CLIENT_SECRET')
+  if (!config.google.oauthRefreshToken) missing.push('GOOGLE_OAUTH_REFRESH_TOKEN')
   if (!config.sanity.token) missing.push('SANITY_WRITE_TOKEN')
   if (!config.sessionSecret || config.sessionSecret.length < 32) missing.push('PUBLISHER_SESSION_SECRET (32+ chars)')
   if (!config.accounts) missing.push('PUBLISHER_ACCOUNTS')

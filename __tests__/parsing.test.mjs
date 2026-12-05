@@ -4,8 +4,6 @@ import { extractElements } from '../src/parse/extract.mjs'
 import { parseBlogDocument } from '../src/parse/blogDoc.mjs'
 import { normalizeMeta, postUrl, slugify } from '../src/parse/meta.mjs'
 import { validateDraft } from '../src/validate.mjs'
-import { buildServiceAccountJwt, createDocsClient } from '../src/google/docsClient.mjs'
-import crypto from 'node:crypto'
 import { sampleBlogDoc, doc, para, h, li, img, table, bold, link, run, LISTS, INLINE } from './fixtures/docs.mjs'
 import { format } from './fixtures/mocks.mjs'
 
@@ -28,37 +26,7 @@ describe('Google Docs URL parsing', () => {
   })
 })
 
-describe('Google Docs API client', () => {
-  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } })
-  it('builds a verifiable RS256 service-account JWT', () => {
-    const jwt = buildServiceAccountJwt({ clientEmail: 'bot@x.iam.gserviceaccount.com', privateKey }, 1000)
-    const [h1, c] = jwt.split('.')
-    expect(JSON.parse(Buffer.from(h1, 'base64url'))).toEqual({ alg: 'RS256', typ: 'JWT' })
-    const claims = JSON.parse(Buffer.from(c, 'base64url'))
-    expect(claims).toMatchObject({ iss: 'bot@x.iam.gserviceaccount.com', scope: 'https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive.file', iat: 1000, exp: 4600 })
-  })
-  it('exchanges the JWT for a token, then fetches the document', async () => {
-    const calls = []
-    const fetchImpl = async (url, opts) => {
-      calls.push(url)
-      if (url.includes('oauth2')) return Response.json({ access_token: 'tok', expires_in: 3600 })
-      expect(opts.headers.authorization).toBe('Bearer tok')
-      return Response.json({ title: 'T', body: { content: [] } })
-    }
-    const c = createDocsClient({ clientEmail: 'bot@x', privateKey }, { fetchImpl })
-    expect((await c.getDocument('abc')).title).toBe('T')
-    await c.getDocument('abc')
-    expect(calls.filter((u) => u.includes('oauth2'))).toHaveLength(1) // token cached
-  })
-  it('explains how to share the doc when Google returns 403', async () => {
-    const fetchImpl = async (url) => (url.includes('oauth2') ? Response.json({ access_token: 't' }) : new Response('', { status: 403 }))
-    const c = createDocsClient({ clientEmail: 'bot@x', privateKey }, { fetchImpl })
-    await expect(c.getDocument('abc')).rejects.toThrow(/Share the Google Doc with bot@x/)
-  })
-  it('fails clearly when credentials are missing', async () => {
-    await expect(createDocsClient({ clientEmail: '', privateKey: '' }).getDocument('x')).rejects.toThrow(/GOOGLE_SERVICE_ACCOUNT_EMAIL/)
-  })
-})
+// Google Docs API client (OAuth 2.0) tests live in docsClient.test.mjs.
 
 describe('content extraction', () => {
   const parts = parse(sampleBlogDoc())

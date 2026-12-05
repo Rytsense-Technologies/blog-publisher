@@ -90,8 +90,9 @@ Preview at a separate Neon branch/dataset if you'd rather keep it isolated).
 | `INNGEST_SIGNING_KEY` | From step 2 | **Yes** |
 | `PUBLISHER_SESSION_SECRET` | 64 random hex characters: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` — a **new** value, not the local/Render one | **Yes** |
 | `PUBLISHER_ACCOUNTS` | One entry per team member, joined with `;` (see "Team accounts" below) | **Yes** |
-| `GOOGLE_SERVICE_ACCOUNT_EMAIL` | `client_email` from the service-account JSON | **Yes** |
-| `GOOGLE_PRIVATE_KEY` | `private_key` from the JSON, starting `-----BEGIN PRIVATE KEY-----` | **Yes** |
+| `GOOGLE_OAUTH_CLIENT_ID` | From the OAuth client (Google Cloud console → Credentials) | **Yes** |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | From the same OAuth client | **Yes** |
+| `GOOGLE_OAUTH_REFRESH_TOKEN` | From `npm run google-oauth-setup` (run locally once — see README.md) | **Yes** |
 | `SANITY_WRITE_TOKEN` | Sanity token with **Editor** permission (sanity.io/manage → project `qpte1dkr` → API → Tokens). Prefer a token minted for this deployment, so it can be revoked separately from the local/Render one | **Yes** |
 | `SANITY_PROJECT_ID` | `qpte1dkr` | Default |
 | `SANITY_DATASET` | `production` | Default |

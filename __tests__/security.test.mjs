@@ -49,6 +49,16 @@ describe('secrets', () => {
     expect(out).not.toContain('neondb_owner')
     expect(out).toContain('postgres://[redacted]@ep-cool-river-123.aws.neon.tech/neondb')
   })
+  it('redacts a Google OAuth refresh token (1//...)', () => {
+    const out = redact('saved GOOGLE_OAUTH_REFRESH_TOKEN=1//09AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-ABCDEFGHIJKLMNOPQRSTUVWX to disk')
+    expect(out).not.toContain('1//09AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-ABCDEFGHIJKLMNOPQRSTUVWX')
+    expect(out).toContain('[redacted]')
+  })
+  it('redacts a Google OAuth client secret (GOCSPX-...)', () => {
+    const out = redact('client_secret=GOCSPX-AbCdEfGhIjKlMnOpQrStUvWxYz01 in the request body')
+    expect(out).not.toContain('GOCSPX-AbCdEfGhIjKlMnOpQrStUvWxYz01')
+    expect(out).toContain('[redacted]')
+  })
   it('parses .env values with quotes and \\n escapes', () => {
     expect(parseEnvFile('A=1\n# c\nB="x\\ny"\nC=\'q\'\nD=scrypt$a$b')).toEqual({ A: '1', B: 'x\ny', C: 'q', D: 'scrypt$a$b' })
   })
@@ -70,7 +80,7 @@ describe('HTTP API', () => {
   beforeAll(async () => {
     t = setup({ docJson: sampleBlogDoc() })
     const auth = createAuth({ accounts: `ram:${hashPassword('a-long-password-1')}`, sessionSecret: secret, secureCookies: false })
-    const config = { ...t.config, google: { clientEmail: 'x', privateKey: 'y' }, sanity: { token: 't' }, sessionSecret: secret, accounts: 'ram:x' }
+    const config = { ...t.config, google: { oauthClientId: 'x', oauthClientSecret: 'y', oauthRefreshToken: 'z' }, sanity: { token: 't' }, sessionSecret: secret, accounts: 'ram:x' }
     server = http.createServer(createApp({ config, auth, pipeline: t.pipeline, store: t.store, docs: t.docs, logger: silentLogger }))
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
     base = `http://127.0.0.1:${server.address().port}`

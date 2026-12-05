@@ -22,6 +22,7 @@ import { diffPost } from '../sanity/diffPost.mjs'
 import { checkExistingPage } from '../siteCheck.mjs'
 import { renderPreviewHtml, renderFaqHtml, renderSidebarCtaHtml } from '../preview.mjs'
 import { PublisherError } from '../util/misc.mjs'
+import { emptyStages } from './store.mjs'
 
 // Associates a thrown error with which analysis stage was running when it escaped
 // analyzeDocument(), WITHOUT ever touching the error object itself — it must reach
@@ -238,6 +239,9 @@ export function createPipeline(deps) {
       preview: a.preview,
       errors: a.errors,
       warnings: a.warnings,
+      // Kept so the dashboard can offer "link this Doc to the existing post" (linkExisting below)
+      // instead of a dead end when the URL is already taken in Sanity.
+      conflicts: a.conflicts.map((c) => ({ _id: c._id, title: c.title || null })),
       status: a.errors.length ? 'invalid' : 'ready',
     })
     return a
@@ -714,7 +718,60 @@ export function createPipeline(deps) {
     }
   }
 
-  const api = { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost }
+  /**
+   * The Doc's URL is already taken by a post created outside this tool (e.g. in Sanity Studio).
+   * Publishing would never overwrite it, so instead link this job to that existing document —
+   * nothing in Sanity is written here. Afterwards the job is an ordinary published row, and
+   * changes reach Sanity only through Re-update, which shows a diff and needs confirmation.
+   */
+  async function linkExisting(id, user) {
+    const job = await store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    if (job.sanityDocumentId) throw new PublisherError('This blog is already linked to a Sanity post — use Re-update.', { code: 'ALREADY_LINKED', status: 409 })
+    if (BUSY_STATUSES.includes(job.status)) throw busy()
+    if (!job.documentId || !job.slug || !job.region) throw new PublisherError('Import the Google Doc first, so its Slug and Region are known.', { code: 'NOT_IMPORTED', status: 409 })
+
+    const conflicts = (await deps.sanity.findConflicts(job.region, job.slug)) || []
+    const ids = [...new Set(conflicts.map((c) => String(c._id).replace(/^drafts\./, '')))]
+    if (!ids.length) throw new PublisherError('No Sanity post uses this URL any more. Click Re-validate, then publish normally.', { code: 'NO_CONFLICT', status: 409 })
+    if (ids.length > 1) throw new PublisherError(`More than one Sanity post uses this URL (${ids.join(', ')}). Remove the duplicate in Sanity Studio first.`, { code: 'AMBIGUOUS', status: 409 })
+    const sanityId = ids[0]
+    const post = await deps.sanity.getFullPost(sanityId)
+    if (!post) {
+      throw new PublisherError(`Only an unpublished Sanity Studio draft (drafts.${sanityId}) uses this URL. Publish or delete that draft in Studio first, or change the Slug in the Doc.`, { code: 'DRAFT_ONLY', status: 409 })
+    }
+    const other = await store.findBySanityId(sanityId)
+    if (other && other.id !== id && other.status !== 'deleted') {
+      throw new PublisherError(`This Sanity post is already in the history as "${other.title || other.slug}". Use Re-update on that row instead (its Google Doc is ${other.docUrl}).`, { code: 'ALREADY_TRACKED', status: 409 })
+    }
+
+    const now = new Date().toISOString()
+    const stages = emptyStages()
+    for (const k of Object.keys(stages)) stages[k] = { ...stages[k], state: 'skipped', message: 'Linked to existing Sanity post', at: now }
+    const linked = await store.claim(id, [job.status], {
+      status: 'sanity_published',
+      sanityDocumentId: sanityId,
+      slug: post.slug?.current || job.slug,
+      region: post.region || job.region,
+      publishedAt: post.publishedAt || null,
+      linkedExisting: { at: now, by: user },
+      errors: [],
+      conflicts: [],
+      lastError: null,
+      stages,
+    })
+    if (!linked) throw busy()
+    logger.info('linked to existing sanity post', { job: id, sanityId, user })
+    const hasStudioDraft = conflicts.some((c) => c._id === `drafts.${sanityId}`)
+    return {
+      job: linked,
+      message: hasStudioDraft
+        ? `Linked to ${sanityId}. Note: Sanity Studio also has unsaved draft changes for this post — publishing that draft in Studio later would replace what Re-update writes.`
+        : `Linked to ${sanityId}.`,
+    }
+  }
+
+  const api = { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost, linkExisting }
   // Non-enumerable: available to src/inngest/functions.mjs (which reuses this same business
   // logic inside durable, cross-instance-safe Inngest functions) without appearing in
   // Object.keys(pipeline) — the pipeline's public surface, asserted by a test, stays unchanged.

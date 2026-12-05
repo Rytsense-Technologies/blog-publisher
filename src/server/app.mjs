@@ -284,7 +284,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 200, summarize(job))
       }
 
-      const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete)$/)
+      const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete|link-existing)$/)
       if (m) {
         const [, id, action] = m
         const job = await store.get(id)
@@ -297,6 +297,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
             warnings: job.warnings,
             stages: job.stages,
             pendingUpdate: job.pendingUpdate || null,
+            conflicts: job.conflicts || [],
           })
         }
         if (action === 'status' && req.method === 'GET') return send(res, 200, { ...summarize(job), stages: job.stages, lastError: job.lastError || null })
@@ -325,6 +326,11 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           await limit('publish', user)
           const updated = await pipeline.applyReupdate(id, user)
           return send(res, 200, { ...summarize(updated), ...(updated.message ? { message: updated.message } : {}) })
+        }
+        if (action === 'link-existing' && req.method === 'POST') {
+          await limit('publish', user)
+          const { job: linked, message } = await pipeline.linkExisting(id, user)
+          return send(res, 200, { ...summarize(linked), message })
         }
         if (action === 'delete' && req.method === 'POST') {
           await limit('publish', user)

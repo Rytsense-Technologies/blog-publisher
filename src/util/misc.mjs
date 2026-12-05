@@ -37,6 +37,8 @@ const SECRET_PATTERNS = [
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /(access_token=)[^&\s]+/g,
   /(postgres(?:ql)?:\/\/)[^@\s]+(?=@)/gi, // DATABASE_URL — keeps the scheme/host visible, drops user:password
+  /\b1\/\/[A-Za-z0-9_-]{15,}/g, // Google OAuth refresh tokens (GOOGLE_OAUTH_REFRESH_TOKEN)
+  /\bGOCSPX-[A-Za-z0-9_-]{10,}/g, // Google OAuth client secrets (GOOGLE_OAUTH_CLIENT_SECRET)
 ]
 
 /** Removes anything that looks like a credential from text before it is logged or returned. */

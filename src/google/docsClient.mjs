@@ -1,66 +1,64 @@
 /**
- * Google Docs API (v1) + Drive API (v3) client using a service account. No googleapis
- * dependency: the OAuth JWT-bearer flow is a signed RS256 JWT exchanged for
- * an access token. Runs server-side only.
+ * Google Docs API (v1) + Drive API (v3) client using OAuth 2.0 user authentication (not a
+ * service account — a personal/consumer Google account has no Workspace, and service accounts
+ * have no Drive storage quota of their own: creating a new file under a service account fails
+ * with "Service Accounts do not have storage quota" unless the file's parent is a Shared Drive,
+ * which requires Google Workspace). Instead, a one-time human consent (scripts/google-oauth-
+ * setup.mjs) yields a refresh token; this client exchanges it for a short-lived access token on
+ * each cold start, cached in memory exactly like the old JWT-bearer flow cached its token.
  *
- * Scope is read+write (not just documents.readonly) so this client can also create and fill in
- * new Docs for the Sanity-import feature (src/jobs/sanityImport.mjs) — existing read-only
- * getDocument() callers are unaffected, a broader scope still permits reads.
+ * New Docs are created inside a "Rytsense Blog Publisher" folder in the connected account's own
+ * My Drive — found-or-created lazily (see resolveFolderId), not a fixed id from config.
  */
-import crypto from 'node:crypto'
 import { PublisherError } from '../util/misc.mjs'
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
-const SCOPE = 'https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive.file'
+// Unchanged from the service-account era — same two scopes, just obtained via user consent now.
+export const OAUTH_SCOPE = 'https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/drive.file'
 const DOCS_API = 'https://docs.googleapis.com/v1/documents/'
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files'
+export const DRIVE_FOLDER_NAME = 'Rytsense Blog Publisher'
 
-const b64url = (buf) => Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
+const isValidFolderId = (id) => typeof id === 'string' && id.trim() !== ''
 
-export function buildServiceAccountJwt({ clientEmail, privateKey }, nowSeconds = Math.floor(Date.now() / 1000)) {
-  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-  const claims = b64url(
-    JSON.stringify({ iss: clientEmail, scope: SCOPE, aud: TOKEN_URL, iat: nowSeconds, exp: nowSeconds + 3600 }),
-  )
-  const signature = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${claims}`), privateKey)
-  return `${header}.${claims}.${b64url(signature)}`
-}
-
-export function createDocsClient({ clientEmail, privateKey, sharedDriveId } = {}, { fetchImpl = fetch } = {}) {
-  let cached = null // { token, expiresAt }
+export function createDocsClient({ oauthClientId, oauthClientSecret, oauthRefreshToken } = {}, { fetchImpl = fetch } = {}) {
+  let cachedToken = null // { token, expiresAt }
+  let cachedFolderId = null
 
   async function accessToken() {
-    if (!clientEmail || !privateKey) {
+    if (!oauthClientId || !oauthClientSecret || !oauthRefreshToken) {
       throw new PublisherError(
-        'Google access is not configured. Set GOOGLE_SERVICE_ACCOUNT_EMAIL and GOOGLE_PRIVATE_KEY in tools/blog-publisher/.env.',
+        'Google access is not configured. Run `node scripts/google-oauth-setup.mjs` once (one-time browser ' +
+          'sign-in), then set GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET and GOOGLE_OAUTH_REFRESH_TOKEN ' +
+          'in tools/blog-publisher/.env.',
         { code: 'GOOGLE_NOT_CONFIGURED', status: 503 },
       )
     }
-    if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token
-    let assertion
-    try {
-      assertion = buildServiceAccountJwt({ clientEmail, privateKey })
-    } catch {
-      throw new PublisherError('GOOGLE_PRIVATE_KEY could not be read. Paste the private_key value from the service-account JSON.', {
-        code: 'GOOGLE_KEY_INVALID',
-        status: 503,
-      })
-    }
+    if (cachedToken && cachedToken.expiresAt > Date.now() + 60_000) return cachedToken.token
     const res = await fetchImpl(TOKEN_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+      body: new URLSearchParams({
+        client_id: oauthClientId,
+        client_secret: oauthClientSecret,
+        refresh_token: oauthRefreshToken,
+        grant_type: 'refresh_token',
+      }),
     })
     if (!res.ok) {
-      throw new PublisherError(`Google sign-in failed (HTTP ${res.status}). Check the service-account email and key.`, {
-        code: 'GOOGLE_AUTH_FAILED',
-        status: 502,
-        recoverable: true,
-      })
+      const body = await res.text().catch(() => '')
+      const revoked = body.includes('invalid_grant')
+      throw new PublisherError(
+        revoked
+          ? 'The saved Google authorization has expired or been revoked. Run `node scripts/google-oauth-setup.mjs` ' +
+              'again to reconnect, then update GOOGLE_OAUTH_REFRESH_TOKEN.'
+          : `Google sign-in failed (HTTP ${res.status}). Check GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.`,
+        { code: revoked ? 'GOOGLE_TOKEN_REVOKED' : 'GOOGLE_AUTH_FAILED', status: 502, recoverable: !revoked },
+      )
     }
     const json = await res.json()
-    cached = { token: json.access_token, expiresAt: Date.now() + (json.expires_in || 3600) * 1000 }
-    return cached.token
+    cachedToken = { token: json.access_token, expiresAt: Date.now() + (json.expires_in || 3600) * 1000 }
+    return cachedToken.token
   }
 
   async function getDocument(documentId) {
@@ -70,7 +68,8 @@ export function createDocsClient({ clientEmail, privateKey, sharedDriveId } = {}
     })
     if (res.status === 403 || res.status === 404) {
       throw new PublisherError(
-        `The publisher cannot open this document (HTTP ${res.status}). Share the Google Doc with ${clientEmail} as a Viewer, then try again.`,
+        `The publisher cannot open this document (HTTP ${res.status}). Make sure it is in the Google account ` +
+          'this publisher is connected to (or shared with that account as at least a Viewer), then try again.',
         { code: 'DOC_NOT_ACCESSIBLE', status: 400 },
       )
     }
@@ -85,27 +84,98 @@ export function createDocsClient({ clientEmail, privateKey, sharedDriveId } = {}
   }
 
   /**
-   * Creates a new, empty Google Doc inside the configured Shared Drive (service accounts have
-   * no Drive storage quota of their own — a file created without a Shared Drive parent fails
-   * with a storage-quota error). Returns the new document's id (same id space as getDocument's
-   * documentId — Drive file id === Docs document id for a Google Doc).
+   * Looks up the "Rytsense Blog Publisher" folder, oldest first. If more than one folder of this
+   * name exists, callers that can see them all pick the same (oldest) one; search can lag behind
+   * new folders, so this is not a guarantee (see resolveFolderId). Nothing is ever deleted.
    */
-  async function createDocument({ title }) {
-    if (!sharedDriveId) {
-      throw new PublisherError(
-        'GOOGLE_SHARED_DRIVE_ID is not set. Create a Shared Drive, share it with ' +
-          `${clientEmail || 'the service account'} as Content Manager, then set GOOGLE_SHARED_DRIVE_ID in tools/blog-publisher/.env.`,
-        { code: 'DRIVE_NOT_CONFIGURED', status: 503 },
-      )
-    }
-    const token = await accessToken()
-    const res = await fetchImpl(`${DRIVE_FILES_API}?supportsAllDrives=true`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ name: title, mimeType: 'application/vnd.google-apps.document', parents: [sharedDriveId] }),
+  async function findFolder(token) {
+    const q = `name='${DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
+    const res = await fetchImpl(`${DRIVE_FILES_API}?q=${encodeURIComponent(q)}&fields=files(id,createdTime)&orderBy=createdTime`, {
+      headers: { authorization: `Bearer ${token}` },
     })
     if (!res.ok) {
-      throw new PublisherError(`Could not create the Google Doc (HTTP ${res.status}). Check GOOGLE_SHARED_DRIVE_ID and that the service account is a Content Manager on it.`, {
+      throw new PublisherError(`Could not look up the "${DRIVE_FOLDER_NAME}" Drive folder (HTTP ${res.status}).`, {
+        code: 'DRIVE_LOOKUP_FAILED',
+        status: 502,
+        recoverable: true,
+      })
+    }
+    const { files } = await res.json()
+    return files && files.length ? files[0].id : null
+  }
+
+  async function createFolder(token) {
+    const res = await fetchImpl(DRIVE_FILES_API, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: DRIVE_FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }),
+    })
+    if (!res.ok) {
+      throw new PublisherError(`Could not create the "${DRIVE_FOLDER_NAME}" Drive folder (HTTP ${res.status}).`, {
+        code: 'DRIVE_FOLDER_CREATE_FAILED',
+        status: 502,
+        recoverable: true,
+      })
+    }
+    const json = await res.json().catch(() => null)
+    if (!isValidFolderId(json?.id)) {
+      throw new PublisherError(`Google Drive did not return an id for the new "${DRIVE_FOLDER_NAME}" folder.`, {
+        code: 'DRIVE_FOLDER_CREATE_FAILED',
+        status: 502,
+        recoverable: true,
+      })
+    }
+    return json.id
+  }
+
+  /**
+   * The folder new Docs go into: the "Rytsense Blog Publisher" folder, found or created on first
+   * use and cached for the life of the process.
+   *
+   * This is best-effort, not guaranteed, deduplication: Drive has no atomic
+   * "create if not exists", and files.list results can lag behind a just-made files.create. Two
+   * first-ever calls racing (e.g. two cold starts) may each create a folder; the post-create
+   * re-list picks the oldest one visible, which usually makes them agree, but if the other
+   * folder has not shown up in search yet each keeps its own. Nothing is ever deleted — the
+   * worst case is a duplicate same-named folder.
+   */
+  async function resolveFolderId() {
+    if (cachedFolderId) return cachedFolderId
+    const token = await accessToken()
+    const existing = await findFolder(token)
+    if (isValidFolderId(existing)) {
+      cachedFolderId = existing
+      return cachedFolderId
+    }
+    const createdId = await createFolder(token)
+    // Search may not show the new folder yet; fall back to it rather than to nothing.
+    const relisted = await findFolder(token)
+    const folderId = isValidFolderId(relisted) ? relisted : createdId
+    if (!isValidFolderId(folderId)) {
+      throw new PublisherError(`Could not determine the "${DRIVE_FOLDER_NAME}" Drive folder id. Try again in a minute.`, {
+        code: 'DRIVE_FOLDER_UNRESOLVED',
+        status: 502,
+        recoverable: true,
+      })
+    }
+    cachedFolderId = folderId
+    return cachedFolderId
+  }
+
+  /**
+   * Creates a new, empty Google Doc inside the "Rytsense Blog Publisher" My Drive folder. Racing
+   * first-time calls may end up in different same-named folders (see resolveFolderId).
+   */
+  async function createDocument({ title }) {
+    const folderId = await resolveFolderId()
+    const token = await accessToken()
+    const res = await fetchImpl(DRIVE_FILES_API, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: title, mimeType: 'application/vnd.google-apps.document', parents: [folderId] }),
+    })
+    if (!res.ok) {
+      throw new PublisherError(`Could not create the Google Doc (HTTP ${res.status}). Check that the Google account is still connected (GOOGLE_OAUTH_REFRESH_TOKEN).`, {
         code: 'DOC_CREATE_FAILED',
         status: 502,
         recoverable: true,

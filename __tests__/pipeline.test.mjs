@@ -294,7 +294,7 @@ describe('Sanity-only publishing', () => {
 
   it('exposes only import/re-validate/publish and Sanity re-update/delete (no deploy or live-check actions)', async () => {
     const { pipeline } = await imported()
-    expect(Object.keys(pipeline).sort()).toEqual(['applyReupdate', 'deletePost', 'fetchForReupdate', 'importDoc', 'publish', 'revalidate'])
+    expect(Object.keys(pipeline).sort()).toEqual(['applyReupdate', 'deletePost', 'fetchForReupdate', 'importDoc', 'linkExisting', 'publish', 'revalidate'])
   })
 })
 
@@ -304,10 +304,55 @@ describe('configuration', () => {
     expect(c.deploy).toBeUndefined()
     const m = missingSettings(c).join(' ')
     expect(m).not.toMatch(/DEPLOY|GITHUB|FTP|NETLIFY/)
-    expect(m).toMatch(/GOOGLE_SERVICE_ACCOUNT_EMAIL/)
+    expect(m).toMatch(/GOOGLE_OAUTH_CLIENT_ID/)
     expect(m).toMatch(/SANITY_WRITE_TOKEN/)
   })
   it('uses SITE_ORIGIN for the generated blog URL', () => {
     expect(getConfig({ SITE_ORIGIN: 'https://rytsensetech.com/' }).siteOrigin).toBe('https://rytsensetech.com')
+  })
+})
+
+describe('linking a Doc to an existing Sanity post (URL already taken)', () => {
+  const LEGACY = 'b9ceece6-1ff6-4ba0-ba6f-7bccef7baec7'
+  const legacyPost = (extra = {}) => ({ _id: LEGACY, _type: 'post', region: 'us', slug: { current: 'ai-radiology-billing-guide' }, title: 'Old', publishedAt: '2026-01-02T00:00:00.000Z', ...extra })
+
+  it('stores the conflicting post on the invalid job so the dashboard can offer the link', async () => {
+    const { job } = await imported({ sanity: mockSanity({ posts: [legacyPost()] }) })
+    expect(job.status).toBe('invalid')
+    expect(job.conflicts).toEqual([{ _id: LEGACY, title: 'Old' }])
+  })
+
+  it('links the job to the existing post without writing to Sanity, then Re-update works on it', async () => {
+    const sanity = mockSanity({ posts: [legacyPost(), { ...legacyPost(), _id: `drafts.${LEGACY}` }] })
+    const { pipeline, job } = await imported({ sanity })
+    const writes = []
+    for (const m of ['createPost', 'updatePost', 'deletePost']) if (sanity[m]) { const orig = sanity[m]; sanity[m] = async (...a) => { writes.push(m); return orig(...a) } }
+
+    const { job: linked, message } = await pipeline.linkExisting(job.id, 'ram')
+    expect(linked).toMatchObject({ status: 'sanity_published', sanityDocumentId: LEGACY, publishedAt: '2026-01-02T00:00:00.000Z', errors: [], conflicts: [] })
+    expect(message).toMatch(/draft changes/)
+    expect(writes).toEqual([])
+
+    const fetched = await pipeline.fetchForReupdate(job.id, 'ram')
+    expect(fetched.pendingUpdate.errors).toEqual([])
+  })
+
+  it('refuses when the URL is only used by a Studio draft', async () => {
+    const draftOnly = { ...legacyPost(), _id: `drafts.${LEGACY}` }
+    const { pipeline, job } = await imported({ sanity: mockSanity({ posts: [draftOnly] }) })
+    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'DRAFT_ONLY' })
+  })
+
+  it('refuses when another history row already tracks that post', async () => {
+    const { pipeline, store, job } = await imported({ sanity: mockSanity({ posts: [legacyPost()] }) })
+    await store.create({ sanityDocumentId: LEGACY, status: 'sanity_published', title: 'Imported earlier', documentId: 'x' })
+    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'ALREADY_TRACKED' })
+  })
+
+  it('refuses when nothing uses the URL any more', async () => {
+    const sanity = mockSanity({ posts: [legacyPost()] })
+    const { pipeline, job } = await imported({ sanity })
+    sanity.findConflicts = async () => []
+    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'NO_CONFLICT' })
   })
 })
