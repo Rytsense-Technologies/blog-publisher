@@ -87,13 +87,42 @@ No schema change; everything is written in the shapes the Studio and the migrati
 | — | `publishedAt`, `articleType: BlogPosting`, `wordCount`, `readingTimeMinutes` (migration formula) |
 
 The document ID is `post-global-<slug>` / `post-us-<slug>`, the same convention
-as the migration scripts. The publisher **creates** that published ID with
-`client.create()`, which fails if the ID exists, so an existing post can never
-be overwritten.
+as the migration scripts. For a new URL the publisher **creates** that published
+ID with `client.create()`, which fails if the ID exists, so creating can never
+overwrite a post.
+
+If the Doc's URL (region **and** slug) already exists in Sanity — for example a
+post written in Sanity Studio with a random ID — **Publish updates that post in
+place** instead:
+
+- It keeps the post's existing `_id`, slug and region, so no second document is created.
+- It patches only the importer-managed fields (the same mapping as Re-update). Every other field, such as related posts, reviewer or closing CTA, is kept.
+- If the post has an unpublished Studio draft (`drafts.<id>`), the draft is deleted in the same transaction, so it can't later override the update.
+- If the post exists only as a Studio draft, it is published under its own ID with the imported content.
+
+The preview warns before publishing, and the button reads **Publish (update existing post)**.
 
 ## Safety rules built in
 
-- **Duplicates are refused** for slug+region, the deterministic ID, any draft using it, or a URL that already returns 200 on the website (legacy non-Sanity pages).
+- **Existing URLs are updated, never duplicated or guessed:**
+  - One post (published and/or draft) at the same region + slug is updated in place, as described above.
+  - The import is refused, listing the IDs and with nothing written, in any of these cases:
+    - More than one document matches.
+    - A document sits at the post's ID with a different slug or region.
+    - Another history entry already manages that post (use **Re-update** there).
+  - Identity is checked again right before writing.
+  - Same slug in a different region is a different URL and is never touched.
+- **One publish per URL at a time:** each publish reserves its URL (`post:<region>:<slug>`) before checking who owns the post. The reservation is held until ownership is recorded.
+  - A second job for the same URL fails with "Another publish … is running" and writes nothing.
+  - A crashed publish frees the URL after 15 minutes, and its own retry can take it back at once.
+  - A publish whose reservation expired and was taken over stops before writing.
+  - Stores: the Neon `publisher_reservations` table, or the JSON store.
+- **Newer Sanity edits are never overwritten:** the preview records the post's revision IDs, and the write uses `ifRevisionID`. If the post was edited in Studio after the preview, publishing stops and asks for **Re-validate**.
+- **Studio drafts are only deleted when confirmed:** the Publish dialog says plainly that an unpublished Studio draft will be permanently deleted. It is deleted only at the exact revision the user confirmed, guarded in the same transaction.
+  - A draft that appears or changes after that stops the publish and asks again.
+  - A draft nobody confirmed is never touched.
+- **Publish dates:** updating an existing post keeps its `publishedAt`, unless the Doc has a **Publish Date** line.
+  - A URL that already returns 200 on the website but is not in Sanity (a legacy page) is still refused.
 - **No duplicate posts on retry:** a per-job lock blocks double clicks. A job that already created its document only re-confirms it on retry, and crash recovery adopts its own document instead of creating a second one.
 - **The previewed version is what gets published:** if the Doc's revision changed after the preview, publishing stops and asks for **Re-validate**.
 - **Images:**

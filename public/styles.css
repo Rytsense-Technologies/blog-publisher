@@ -418,9 +418,3 @@ th.sortable[aria-sort="descending"]::after { content: "↓"; opacity: 1; }
 #drafts td.actions { white-space: nowrap; }
 #drafts td.actions .btn + .btn { margin-left: 6px; }
 @media (max-width: 640px) { .result-info { margin-left: 0; } .select-label select { min-width: 0; } }
-
-/* "Update the existing post with this Doc" panel, under a URL-conflict error */
-.link-existing { margin: 10px 0; padding: 14px 16px; border-radius: var(--radius-sm); background: var(--brand-soft); border: 1px solid color-mix(in srgb, var(--brand) 25%, transparent); }
-.link-existing strong { display: block; color: var(--brand); }
-.link-existing p { margin: 6px 0 10px; font-size: 13.5px; color: var(--ink-2); }
-.link-existing .error { margin: 8px 0 0; }

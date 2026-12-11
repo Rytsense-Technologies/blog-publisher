@@ -159,6 +159,38 @@ export function createNeonJobStore(sql) {
       return rows[0] ? rows[0].payload : null
     },
     // Every write above is already durable (HTTP round trip to Neon committed before it resolves).
+    /**
+     * URL reservations (publisher_reservations, src/db/schema.sql) — same contract as the JSON
+     * store. reserve() is ONE statement: Postgres serializes concurrent upserts on the same
+     * primary key, and the conditional DO UPDATE only fires when the row is ours or expired, so
+     * two instances can never both get `acquired: true`. Expiry uses the database clock (NOW()),
+     * never an instance's own clock.
+     */
+    async reserve(key, owner, ttlMs) {
+      const secs = ttlMs / 1000
+      const rows = await sql`
+        INSERT INTO publisher_reservations (key, owner, acquired_at, expires_at)
+        VALUES (${key}, ${owner}, NOW(), NOW() + make_interval(secs => ${secs}))
+        ON CONFLICT (key) DO UPDATE SET
+          owner = EXCLUDED.owner,
+          acquired_at = CASE WHEN publisher_reservations.owner = EXCLUDED.owner THEN publisher_reservations.acquired_at ELSE EXCLUDED.acquired_at END,
+          expires_at = EXCLUDED.expires_at
+        WHERE publisher_reservations.owner = EXCLUDED.owner OR publisher_reservations.expires_at < NOW()
+        RETURNING owner
+      `
+      if (rows[0]?.owner === owner) return { acquired: true }
+      const held = await sql`SELECT owner, expires_at FROM publisher_reservations WHERE key = ${key}`
+      return { acquired: false, holder: held[0]?.owner || null, expiresAt: held[0]?.expires_at || null }
+    },
+    async renewReservation(key, owner, ttlMs) {
+      const secs = ttlMs / 1000
+      const rows = await sql`UPDATE publisher_reservations SET expires_at = NOW() + make_interval(secs => ${secs}) WHERE key = ${key} AND owner = ${owner} RETURNING owner`
+      return rows.length > 0
+    },
+    async releaseReservation(key, owner) {
+      const rows = await sql`DELETE FROM publisher_reservations WHERE key = ${key} AND owner = ${owner} RETURNING key`
+      return rows.length > 0
+    },
     flush: () => Promise.resolve(),
   }
 }

@@ -284,7 +284,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 200, summarize(job))
       }
 
-      const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete|link-existing)$/)
+      const m = url.pathname.match(/^\/api\/blog\/([0-9a-f-]{36})\/(preview|status|publish|reupdate\/fetch|reupdate\/apply|delete)$/)
       if (m) {
         const [, id, action] = m
         const job = await store.get(id)
@@ -297,12 +297,16 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
             warnings: job.warnings,
             stages: job.stages,
             pendingUpdate: job.pendingUpdate || null,
-            conflicts: job.conflicts || [],
           })
         }
         if (action === 'status' && req.method === 'GET') return send(res, 200, { ...summarize(job), stages: job.stages, lastError: job.lastError || null })
         if (action === 'publish' && req.method === 'POST') {
           await limit('publish', user)
+          // What the user confirmed in the Publish dialog: which Studio draft revision (if any)
+          // may be discarded when this import updates an existing post. Checked again against
+          // Sanity right before writing (pipeline.mjs updateExisting) — any other draft is kept.
+          const body = await readJson(req)
+          await pipeline.recordPublishConfirmation(id, user, { discardDraftRev: body.discardDraftRev ?? null })
           if (useInngest()) {
             // Same validation publish() would do locally, as an early check — the Inngest
             // function re-checks and claims the job atomically before doing anything, which is
@@ -326,11 +330,6 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
           await limit('publish', user)
           const updated = await pipeline.applyReupdate(id, user)
           return send(res, 200, { ...summarize(updated), ...(updated.message ? { message: updated.message } : {}) })
-        }
-        if (action === 'link-existing' && req.method === 'POST') {
-          await limit('publish', user)
-          const { job: linked, message } = await pipeline.linkExisting(id, user)
-          return send(res, 200, { ...summarize(linked), message })
         }
         if (action === 'delete' && req.method === 'POST') {
           await limit('publish', user)

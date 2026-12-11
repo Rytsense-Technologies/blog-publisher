@@ -11,8 +11,12 @@ import { silentLogger } from '../../src/util/log.mjs'
 export const format = loadDocFormat()
 
 export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pichandi' }], categories = [{ _id: 'cat-rcm', title: 'RCM' }], tags = [], posts = [] } = {}) {
-  const docs = [...posts]
-  const calls = { create: 0, upload: 0, update: 0, delete: 0, migrate: 0 }
+  // Every stored document carries a revision (`_rev`) that changes on each write, like Sanity's.
+  let revCounter = 0
+  const nextRev = () => `rev${++revCounter}`
+  const docs = posts.map((d) => ({ _rev: nextRev(), ...d }))
+  const revisionChanged = (id) => new PublisherError(`${id} (or its Studio draft) changed in Sanity while publishing. Nothing was written.`, { code: 'REVISION_CHANGED', status: 409, recoverable: true })
+  const calls = { create: 0, upload: 0, update: 0, delete: 0, migrate: 0, publishDraft: 0 }
   const s = {
     docs,
     calls,
@@ -38,7 +42,9 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
     },
     async findConflicts(region, slug) {
       const id = `post-${region}-${slug}`
-      return docs.filter((d) => (d.region === region && d.slug?.current === slug) || d._id === id || d._id === `drafts.${id}`).map((d) => ({ _id: d._id, title: d.title, _createdAt: d._createdAt }))
+      return docs
+        .filter((d) => (d.region === region && d.slug?.current === slug) || d._id === id || d._id === `drafts.${id}`)
+        .map((d) => ({ _id: d._id, _rev: d._rev, title: d.title, _createdAt: d._createdAt, region: d.region, slug: d.slug?.current, publishedAt: d.publishedAt }))
     },
     /** Read-only discovery for the "Import existing Sanity posts" picker — see sanityGateway.listPosts. */
     async listPosts({ region = '', search = '', offset = 0, limit = 20 } = {}) {
@@ -75,7 +81,7 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
       calls.create++
       if (s.failCreate) throw s.failCreate
       if (docs.some((d) => d._id === doc._id)) throw new PublisherError(`A post with ID ${doc._id} already exists in Sanity. Nothing was overwritten.`, { code: 'DUPLICATE', status: 409 })
-      docs.push({ ...doc, _createdAt: new Date().toISOString() })
+      docs.push({ ...doc, _rev: nextRev(), _createdAt: new Date().toISOString() })
       return doc
     },
     async getPublished(id) {
@@ -88,16 +94,39 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
       const d = docs.find((x) => x._id === id)
       return d ? JSON.parse(JSON.stringify(d)) : null
     },
-    async updatePost(id, doc, { unset = [] } = {}) {
+    async updatePost(id, doc, { unset = [], ifRevisionID, discardDraftRev } = {}) {
       calls.update++
-      s.lastUpdate = { id, doc, unset }
+      s.lastUpdate = { id, doc, unset, ifRevisionID, discardDraftRev }
       if (s.failUpdate) throw s.failUpdate
+      if (s.beforeCommit) await s.beforeCommit({ id })
       const idx = docs.findIndex((d) => d._id === id)
       if (idx < 0) throw new PublisherError(`No document with ID ${id} to update.`, { code: 'NOT_FOUND' })
+      // All guards first, like one Sanity transaction: any mismatch applies nothing.
+      if (ifRevisionID && docs[idx]._rev !== ifRevisionID) throw revisionChanged(id)
+      const draftIdx = docs.findIndex((d) => d._id === `drafts.${id}`)
+      if (discardDraftRev && (draftIdx < 0 || docs[draftIdx]._rev !== discardDraftRev)) throw revisionChanged(id)
       const { _id, _type, slug, region, ...patchFields } = doc
-      docs[idx] = { ...docs[idx], ...patchFields }
+      docs[idx] = { ...docs[idx], ...patchFields, _rev: nextRev() }
       for (const f of unset) if (f === 'templateVariant' && !(f in patchFields)) delete docs[idx][f]
-      return docs[idx]
+      const updated = docs[idx]
+      if (discardDraftRev) docs.splice(docs.findIndex((d) => d._id === `drafts.${id}`), 1)
+      return updated
+    },
+    /** Fake of sanityGateway.publishDraft: published copy = draft fields + importer fields; draft removed. */
+    async publishDraft(id, draft, doc, { unset = [] } = {}) {
+      calls.publishDraft++
+      if (s.failPublishDraft) throw s.failPublishDraft
+      if (s.beforeCommit) await s.beforeCommit({ id })
+      // Guards (one transaction): the draft is still at the revision read; no published copy yet.
+      const current = docs.find((d) => d._id === `drafts.${id}`)
+      if (!current || current._rev !== draft._rev || docs.some((d) => d._id === id)) throw revisionChanged(id)
+      const { _id: _d, _rev, _createdAt, _updatedAt, ...draftFields } = draft
+      const { _id, _type, slug, region, ...patchFields } = doc
+      const published = { ...draftFields, ...patchFields, _id: id, _type: 'post', _rev: nextRev(), _createdAt: new Date().toISOString() }
+      for (const f of unset) if (f === 'templateVariant' && !(f in patchFields)) delete published[f]
+      docs.push(published)
+      for (let i = docs.length - 1; i >= 0; i--) if (docs[i]._id === `drafts.${id}`) docs.splice(i, 1)
+      return published
     },
     async deletePost(id) {
       calls.delete++
@@ -115,7 +144,7 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
       calls.migrate++
       if (s.failMigrate) throw s.failMigrate
       if (docs.some((d) => d._id === newDoc._id)) throw new PublisherError(`A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`, { code: 'DUPLICATE', status: 409 })
-      docs.push({ ...newDoc, _createdAt: new Date().toISOString() })
+      docs.push({ ...newDoc, _rev: nextRev(), _createdAt: new Date().toISOString() })
       for (let i = docs.length - 1; i >= 0; i--) {
         if (docs[i]._id === oldId || docs[i]._id === `drafts.${oldId}`) docs.splice(i, 1)
       }
@@ -154,7 +183,7 @@ export function mockFetch() {
   return fn
 }
 
-export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchImage(), fetchImpl = mockFetch(), siteRoutes = null, docsWriter = null } = {}) {
+export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchImage(), fetchImpl = mockFetch(), siteRoutes = null, docsWriter = null, pipelineOptions = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-test-'))
   const store = createJobStore(dir)
   // docsWriter (see mockDocsWriter() below) is only merged in when a test asks for it, so every
@@ -162,7 +191,7 @@ export function setup({ sanity = mockSanity(), docJson, fetchImage = mockFetchIm
   // tests assert on that shape directly as proof no Drive/Docs write capability was touched.
   const docs = { current: docJson, async getDocument() { return docs.current }, ...(docsWriter || {}) }
   const config = { siteOrigin: 'https://rytsensetech.com' }
-  const pipeline = createPipeline({ docs, sanity, fetchImage, format, config, store, logger: silentLogger, siteOrigin: 'https://rytsensetech.com', fetchImpl, pollMs: 1, siteRoutes })
+  const pipeline = createPipeline({ docs, sanity, fetchImage, format, config, store, logger: silentLogger, siteOrigin: 'https://rytsensetech.com', fetchImpl, pollMs: 1, siteRoutes, ...pipelineOptions })
   return { pipeline, store, sanity, docs, fetchImpl, config, dir }
 }
 

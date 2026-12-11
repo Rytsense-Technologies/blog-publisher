@@ -5,8 +5,10 @@
  * Publishing convention of this project: published documents have plain IDs
  * (`post-global-<slug>`, `post-us-<slug>` — same as the migration scripts) and
  * drafts live under `drafts.<id>`. Creating the plain ID publishes the post;
- * `create()` fails with 409 if that ID already exists, so an existing post can
- * never be overwritten.
+ * `create()` fails with 409 if that ID already exists, so createPost can never
+ * overwrite a post. Updating an existing post (Re-update, or an import whose
+ * URL already exists — see pipeline.mjs resolveExisting) only ever patches the
+ * importer-managed fields of one exact, identity-checked document ID.
  */
 import { createClient } from '@sanity/client'
 import { PublisherError } from '../util/misc.mjs'
@@ -17,6 +19,10 @@ export function postDocumentId(region, slug) {
   const prefix = `post-${KNOWN_REGIONS.includes(region) ? region : 'global'}`
   return `${prefix}-${String(slug).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-')}`.slice(0, 128)
 }
+
+// Never present on a document: unsetting it changes nothing. It only gives a guard patch (one that
+// exists to carry `ifRevisionID` ahead of a delete in the same transaction) an operation to run.
+export const REVISION_GUARD_FIELD = '_publisherRevisionGuard'
 
 export function createSanityGateway(settings, { client } = {}) {
   if (!client) {
@@ -35,6 +41,20 @@ export function createSanityGateway(settings, { client } = {}) {
       useCdn: false,
       perspective: 'raw',
     })
+  }
+
+  // A 409 from a revision-guarded transaction: some document changed since it was checked (an
+  // `ifRevisionID` mismatch, or a `create` whose ID now exists). Nothing in the transaction applied.
+  const revisionGuarded = async (id, fn) => {
+    try {
+      return await fn()
+    } catch (err) {
+      const status = err?.statusCode || err?.response?.statusCode
+      if (status === 409) {
+        throw new PublisherError(`${id} (or its Studio draft) changed in Sanity while publishing. Nothing was written. Click Re-validate to review the latest version, then publish again.`, { code: 'REVISION_CHANGED', status: 409, recoverable: true })
+      }
+      return wrap('document update', () => Promise.reject(err))
+    }
   }
 
   const wrap = async (what, fn) => {
@@ -102,12 +122,16 @@ export function createSanityGateway(settings, { client } = {}) {
       )
     },
 
-    /** Any post (published or draft) already using this slug + region, or this document ID. */
+    /**
+     * Any post (published or draft) already using this slug + region, or this document ID.
+     * region/slug are projected so the caller can verify each match really is this URL —
+     * a document can sit at the predictable ID with a different slug/region (renamed in Studio).
+     */
     async findConflicts(region, slug) {
       const id = postDocumentId(region, slug)
       return wrap('duplicate check', () =>
         client.fetch(
-          `*[(_type == "post" && region == $region && slug.current == $slug) || _id in [$id, "drafts." + $id]]{ _id, title, _createdAt }`,
+          `*[(_type == "post" && region == $region && slug.current == $slug) || _id in [$id, "drafts." + $id]]{ _id, _rev, title, _createdAt, region, "slug": slug.current, publishedAt }`,
           { region, slug, id },
         ),
       )
@@ -200,16 +224,52 @@ export function createSanityGateway(settings, { client } = {}) {
      * replace. `_id`, `_type`, `slug` and `region` are identity and are
      * never part of the patch, even if present on `doc`.
      */
-    async updatePost(id, doc, { unset = [] } = {}) {
+    async updatePost(id, doc, { unset = [], ifRevisionID, discardDraftRev } = {}) {
       const { _id, _type, slug, region, ...patchFields } = doc
       // `unset` is limited to fields the importer manages (currently templateVariant, for
       // a Doc that switches back to "Template: Default"); identity fields are never unset.
       const toUnset = unset.filter((f) => f === 'templateVariant' && !(f in patchFields))
+      if (ifRevisionID) {
+        // Import-update of an existing post (pipeline.mjs updateExisting). One transaction:
+        //  - the patch only applies if the published document is still at the revision that was
+        //    checked (`ifRevisionID`) — a newer Studio edit makes Sanity reject everything;
+        //  - when the user confirmed discarding the Studio draft at revision `discardDraftRev`,
+        //    a guard patch on the draft (same ifRevisionID rule) runs before its delete, so a
+        //    draft edited after that confirmation aborts the transaction instead of being lost.
+        //    Without a confirmed revision the draft is never touched.
+        let tx = client.transaction().patch(id, { set: patchFields, ...(toUnset.length ? { unset: toUnset } : {}), ifRevisionID })
+        if (discardDraftRev) tx = tx.patch(`drafts.${id}`, { ifRevisionID: discardDraftRev, unset: [REVISION_GUARD_FIELD] }).delete(`drafts.${id}`)
+        return revisionGuarded(id, () => tx.commit())
+      }
       return wrap('document update', () => {
         let patch = client.patch(id).set(patchFields)
         if (toUnset.length) patch = patch.unset(toUnset)
         return patch.commit()
       })
+    },
+
+    /**
+     * Publishes a post that so far exists only as a Studio draft (`drafts.<id>`), with freshly
+     * imported content: creates the published document under the same `<id>` — the draft's own
+     * fields as the base, the importer-managed fields from `doc` on top — and removes the draft,
+     * in one transaction. `create` (not createOrReplace) fails with 409 if a published document
+     * appeared meanwhile, so nothing is ever silently overwritten.
+     */
+    async publishDraft(id, draft, doc, { unset = [] } = {}) {
+      const { _id: _draftId, _rev, _createdAt, _updatedAt, ...draftFields } = draft
+      const { _id, _type, slug, region, ...patchFields } = doc
+      const published = { ...draftFields, ...patchFields, _id: id, _type: 'post' }
+      for (const f of unset) if (f === 'templateVariant' && !(f in patchFields)) delete published[f]
+      // Guard first: the transaction aborts if the draft is no longer at the revision that was
+      // read (and confirmed); `create` aborts it if a published copy appeared meanwhile.
+      return revisionGuarded(id, () =>
+        client
+          .transaction()
+          .patch(`drafts.${id}`, { ifRevisionID: _rev, unset: [REVISION_GUARD_FIELD] })
+          .create(published)
+          .delete(`drafts.${id}`)
+          .commit(),
+      )
     },
 
     /**

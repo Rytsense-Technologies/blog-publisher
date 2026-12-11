@@ -246,34 +246,6 @@ $('sanityImportSelectedBtn').addEventListener('click', async () => {
   loadHistory()
 })
 
-// The Doc's URL already belongs to a post made outside this tool (e.g. in Sanity Studio).
-// Publishing never overwrites it, so offer to link this Doc to that post; the actual change
-// then goes through Re-update, which shows a diff and needs confirmation.
-function linkExistingPanel(job) {
-  const id = job.conflicts[0]._id.replace(/^drafts\./, '')
-  const title = job.conflicts.find((c) => c.title)?.title || id
-  const msg = el('p', { class: 'error', role: 'alert' })
-  const btn = el('button', { class: 'btn primary', type: 'button', onclick: async () => {
-    busy(btn, true, 'Linking…')
-    msg.textContent = ''
-    try {
-      const linked = await api(`/api/blog/${job.id}/link-existing`, { method: 'POST' })
-      loadHistory()
-      await openJob(job.id)
-      if (linked.message) { $('importMsg').textContent = `✓ ${linked.message}` }
-      openReupdate(linked)
-    } catch (err) {
-      msg.textContent = err.message
-      busy(btn, false, 'Update the existing post with this Doc')
-    }
-  } }, 'Update the existing post with this Doc')
-  return el('div', { class: 'link-existing' },
-    el('strong', {}, 'This URL already belongs to an existing post'),
-    el('p', {}, `“${title}” (${id}) was created outside the publisher. If this Doc is meant to replace that post's content, link them. Nothing changes in Sanity until you review the differences and click “Update Existing Blog”. If it's a different post, change the Slug in the Doc and Re-validate instead.`),
-    el('div', { class: 'actions' }, btn),
-    msg)
-}
-
 // ── Job view ──────────────────────────────────────────────────────────────
 async function openJob(id) {
   currentJobId = id
@@ -286,13 +258,16 @@ async function openJob(id) {
   $('jobArea').scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+// Set from the preview: the existing Sanity post this import will update in place, if any.
+let previewExistingPost = null
+
 function renderPreview(job) {
   const p = job.preview
+  previewExistingPost = p?.existingPost || null
   const probs = $('problems')
   probs.replaceChildren()
   if (job.errors?.length) probs.append(el('ul', { class: 'problems errors' }, el('strong', {}, `${job.errors.length} problem(s) — fix them in the Google Doc, then Re-validate`), job.errors.map((x) => el('li', {}, x))))
   if (job.warnings?.length) probs.append(el('ul', { class: 'problems warnings' }, el('strong', {}, 'Warnings (publishing is allowed)'), job.warnings.map((x) => el('li', {}, x))))
-  if (job.conflicts?.length && !job.sanityDocumentId) probs.append(linkExistingPanel(job))
   if (!p) {
     // Analysis failed before a preview could be built at all (see the error above, already
     // shown via the problems panel / job error — not repeated here). Every section is cleared
@@ -350,7 +325,9 @@ function renderStatus(job) {
   const actions = $('jobActions')
   actions.replaceChildren(el('span', {}, 'Status: ', pill(job.status)))
   $('publishBtn').disabled = !(job.status === 'ready' || job.canRetryPublish)
-  $('publishBtn').textContent = job.status === 'failed' ? 'Retry publish' : 'Publish'
+  // An import whose URL already exists in Sanity updates that post in place (see the warning).
+  const updatesExisting = Boolean(previewExistingPost) && !job.sanityDocumentId
+  $('publishBtn').textContent = job.status === 'failed' ? 'Retry publish' : updatesExisting ? 'Publish (update existing post)' : 'Publish'
   $('revalidateBtn').disabled = Boolean(job.sanityDocumentId) || job.status === 'publishing'
   // A "draft" is just a 'ready' job the writer isn't publishing yet — it already sits in history
   // under that status (shown as "Draft" there, see STATUS_LABEL) whether or not they click this;
@@ -386,12 +363,34 @@ function startPolling() {
   }, 2500)
 }
 
+// The Publish confirmation: a new post, or an overwrite of an existing one — and, if that post has
+// an unpublished Sanity Studio draft, an explicit warning that the draft is permanently deleted.
+function publishConfirmText(job, ep) {
+  const head = `Sanity ID: ${job.preview?.sanityDocumentId}\nBlog URL: ${job.blogUrl}`
+  if (!ep) return `Publish "${job.title}" as a NEW post?\n\n${head}\n\nIt is created as a published post in the production dataset.`
+  const dated = job.preview?.fields?.publishedAt ? "replaced by the Doc's Publish Date" : 'kept as it is'
+  let text = `OVERWRITE the existing Sanity post "${ep.title || ep.id}"?\n\n${head}\n\n` +
+    `• Its title, body, images, SEO, FAQs, author, category and tags are replaced with this Google Doc's content.\n` +
+    `• Same document ID and URL. Fields this Doc doesn't manage (related posts, reviewer, closing CTA, …) are kept.\n` +
+    `• Publish date: ${dated}.`
+  if (ep.hasDraft) {
+    text += ep.hasPublished
+      ? `\n\n⚠ This post has an UNPUBLISHED SANITY STUDIO DRAFT. Publishing PERMANENTLY DELETES that draft — any unsaved edits in Studio are lost and cannot be recovered.`
+      : `\n\n⚠ This post exists only as an UNPUBLISHED SANITY STUDIO DRAFT. Publishing publishes it with this Doc's content and deletes the draft — unsaved Studio edits to those fields are lost and cannot be recovered.`
+  }
+  return text
+}
+
 $('publishBtn').addEventListener('click', async () => {
   if (!currentJobId) return
   const job = await api(`/api/blog/${currentJobId}/preview`)
-  if (!confirm(`Publish "${job.title}" to Sanity?\n\nSanity ID: ${job.preview?.sanityDocumentId}\nBlog URL: ${job.blogUrl}\n\nIt is created as a published post in the production dataset.`)) return
+  const ep = job.preview?.existingPost
+  if (!confirm(publishConfirmText(job, ep))) return
+  // A Studio draft is only ever discarded at the exact revision confirmed here; if it changes
+  // before the write, publishing stops and asks again (see pipeline.mjs updateExisting).
+  const discardDraftRev = ep?.hasDraft ? ep.draftRev : null
   try {
-    await api(`/api/blog/${currentJobId}/publish`, { method: 'POST' })
+    await api(`/api/blog/${currentJobId}/publish`, { method: 'POST', body: { discardDraftRev } })
     startPolling()
   } catch (err) {
     $('jobError').textContent = err.message

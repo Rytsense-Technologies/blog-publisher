@@ -11,6 +11,8 @@ export function createFakeSql() {
   const removed = [] // { id, removed_at, payload }
   const migrations = new Map() // source_key -> { sha256, imported_at, jobs_imported, removed_jobs_imported }
   const rateLimits = new Map() // "key|window_start" -> { key, window_start, count }
+  const reservations = new Map() // key -> { owner, acquired_at, expires_at (ms) }
+  let now = () => Date.now() // the database clock (NOW()); tests can move it via sql._setNow()
   const calls = []
   let failWhen = null // optional (text) => boolean, set via sql._failWhen(fn), for fault-injection tests
 
@@ -42,6 +44,35 @@ export function createFakeSql() {
       const toDelete = batchSize === undefined ? matching : matching.slice(0, batchSize)
       for (const [k] of toDelete) rateLimits.delete(k)
       return toDelete.map(([, row]) => ({ key: row.key }))
+    }
+    if (text.includes('INSERT INTO publisher_reservations')) {
+      // One atomic statement in Postgres (INSERT … ON CONFLICT … DO UPDATE … WHERE owner = mine OR
+      // expired … RETURNING owner): evaluated here in one synchronous exec(), so concurrent calls
+      // are serialized the same way Postgres serializes upserts on one primary key.
+      const [key, owner, secs] = values
+      const cur = reservations.get(key)
+      const t = now()
+      if (cur && cur.owner !== owner && cur.expires_at >= t) return []
+      reservations.set(key, { owner, acquired_at: cur?.owner === owner ? cur.acquired_at : t, expires_at: t + secs * 1000 })
+      return [{ owner }]
+    }
+    if (text.includes('SELECT owner, expires_at FROM publisher_reservations')) {
+      const cur = reservations.get(values[0])
+      return cur ? [{ owner: cur.owner, expires_at: new Date(cur.expires_at).toISOString() }] : []
+    }
+    if (text.includes('UPDATE publisher_reservations')) {
+      const [secs, key, owner] = values
+      const cur = reservations.get(key)
+      if (!cur || cur.owner !== owner) return []
+      cur.expires_at = now() + secs * 1000
+      return [{ owner }]
+    }
+    if (text.includes('DELETE FROM publisher_reservations')) {
+      const [key, owner] = values
+      const cur = reservations.get(key)
+      if (!cur || cur.owner !== owner) return []
+      reservations.delete(key)
+      return [{ key }]
     }
     if (text.includes('INSERT INTO publisher_jobs')) {
       const [id, status, created_at, updated_at, payload] = values
@@ -124,6 +155,8 @@ export function createFakeSql() {
   sql._removed = removed
   sql._migrations = migrations
   sql._rateLimits = rateLimits
+  sql._reservations = reservations
+  sql._setNow = (fn) => { now = fn }
   sql._calls = calls
   sql._failWhen = (fn) => { failWhen = fn }
   return sql

@@ -12,7 +12,7 @@ untouched by any of this — this is a separate, additive deployment target.
 |---|---|
 | Functions | `api/index.mjs` (dashboard + all `/api/*` routes), `api/inngest.mjs` (Inngest's webhook target) — see `vercel.json` for the rewrites that route the app's actual paths to `api/index` |
 | Static assets | `public/index.html`, `app.js`, `styles.css` are served directly by Vercel from `public/` — never through a function |
-| Job store | **Neon Postgres** (`publisher_jobs`, `publisher_removed_jobs`, `publisher_migrations`, `publisher_rate_limits` — `src/db/schema.sql`). No local disk is used or needed |
+| Job store | **Neon Postgres** (`publisher_jobs`, `publisher_removed_jobs`, `publisher_migrations`, `publisher_rate_limits`, `publisher_reservations` — `src/db/schema.sql`). No local disk is used or needed |
 | Background work | Document import/analysis and publishing run as **durable Inngest functions** (`src/inngest/functions.mjs`), triggered by events the HTTP routes send; the routes themselves return immediately (202) with an id to poll |
 | Health check | `GET /healthz` → `200 {"status":"ok"}` when the Neon store is active, this runs a real, bounded `SELECT 1` through it (not a filesystem check — there's no local disk to check); `503 {"status":"database-unavailable"}` if that fails or times out |
 | Secrets | Vercel Environment Variables only. Never sent to the browser. No `.env` file on Vercel |
@@ -31,7 +31,11 @@ The function's log output says which one (`src/config.mjs`'s `productionProblems
 You already have a Neon project (`blog-publisher-sg`, AWS Singapore, database `neondb`, branch
 `production`) with the `publisher_jobs`, `publisher_removed_jobs` and `publisher_migrations`
 tables. Batch 3 of this migration added one more table, `publisher_rate_limits` (shared rate
-limiting across serverless instances). Apply the full current schema once:
+limiting across serverless instances), and the upsert-safety change added `publisher_reservations`
+(one row per post URL being published right now, so two jobs can never publish the same URL at
+once). **Apply the schema before deploying code that uses it** — without the table, every publish
+fails with a database error (safely: nothing is written to Sanity). Apply the full current schema
+once:
 
 ```bash
 psql "$DATABASE_URL" -f src/db/schema.sql

@@ -41,17 +41,19 @@ describe('import + preview', () => {
     expect(job.errors.join(' ')).toMatch(/Author "Ramkumar Pichandi" was not found/)
   })
 
-  it('prevents duplicate slug + region before publishing', async () => {
+  it('an existing post with the same slug + region is shown as an in-place update, not an error', async () => {
     const sanity = mockSanity({ posts: [{ _id: 'post-us-ai-radiology-billing-guide', _type: 'post', region: 'us', slug: { current: 'ai-radiology-billing-guide' }, title: 'Old' }] })
     const { job } = await imported({ sanity })
-    expect(job.status).toBe('invalid')
-    expect(job.errors[0]).toMatch(/already uses this URL/)
+    expect(job.status).toBe('ready')
+    expect(job.warnings[0]).toMatch(/already exists in Sanity as "Old".*overwrite that post's content in place/)
+    expect(job.preview.existingPost).toMatchObject({ id: 'post-us-ai-radiology-billing-guide', hasPublished: true, hasDraft: false })
   })
 
-  it('also refuses a slug used only by a draft', async () => {
+  it('a slug used only by a Studio draft is shown as publishing that draft', async () => {
     const sanity = mockSanity({ posts: [{ _id: 'drafts.post-us-ai-radiology-billing-guide', region: 'us', slug: { current: 'ai-radiology-billing-guide' }, title: 'Draft' }] })
     const { job } = await imported({ sanity })
-    expect(job.errors[0]).toMatch(/already uses this URL/)
+    expect(job.status).toBe('ready')
+    expect(job.warnings[0]).toMatch(/unpublished Studio draft: publishing publishes it.*You will be asked to confirm/)
   })
 
   it('refuses a URL that already exists on the website (legacy page)', async () => {
@@ -194,14 +196,30 @@ describe('publishing', () => {
     expect(sanity.docs).toHaveLength(1)
   })
 
-  it('a 409 from Sanity (post appeared meanwhile) is a non-retryable duplicate', async () => {
+  it('a 409 from Sanity (post appeared meanwhile) fails without overwriting; after Re-validate the post is updated in place', async () => {
     const { pipeline, job, store, sanity } = await imported()
     sanity.failCreate = new PublisherError('A post with ID post-us-x already exists in Sanity. Nothing was overwritten.', { code: 'DUPLICATE', status: 409 })
     await pipeline.publish(job.id, 'ram').done
-    const j = store.get(job.id)
+    let j = store.get(job.id)
     expect(j.status).toBe('failed')
-    expect(j.lastError.recoverable).toBe(false)
-    expect(() => pipeline.publish(job.id, 'ram')).toThrow(/cannot be retried/)
+    expect(j.lastError.recoverable).toBe(true)
+    // Someone else's post now occupies the URL (created outside this job).
+    sanity.failCreate = null
+    sanity.docs.push({ _id: 'post-us-ai-radiology-billing-guide', _rev: 'studio-1', _type: 'post', region: 'us', slug: { current: 'ai-radiology-billing-guide' }, title: 'Made in Studio', _createdAt: '2020-01-01T00:00:00.000Z', reviewer: { _ref: 'author-x' } })
+    // The preview promised a NEW post — a retry must not silently overwrite the one that appeared.
+    await pipeline.publish(job.id, 'ram').done
+    j = store.get(job.id)
+    expect(j.lastError).toMatchObject({ code: 'TARGET_CHANGED', recoverable: true })
+    expect(sanity.calls.update).toBe(0)
+    // Re-validate shows the overwrite; publishing then updates that post in place.
+    await pipeline.revalidate(job.id, 'ram')
+    expect(store.get(job.id).preview.existingPost.id).toBe('post-us-ai-radiology-billing-guide')
+    await pipeline.publish(job.id, 'ram').done
+    j = store.get(job.id)
+    expect(j.status).toBe('sanity_published')
+    expect(sanity.docs.filter((d) => d._id.endsWith('ai-radiology-billing-guide'))).toHaveLength(1)
+    expect(sanity.docs[0]).toMatchObject({ _id: 'post-us-ai-radiology-billing-guide', reviewer: { _ref: 'author-x' } })
+    expect(sanity.calls.update).toBe(1)
   })
 
   it('recovers when the document was created but the job did not record it', async () => {
@@ -249,7 +267,7 @@ describe('Sanity-only publishing', () => {
   it('the published document keeps the existing schema shape (no publisher-only fields)', async () => {
     const { pipeline, job, sanity } = await imported()
     await pipeline.publish(job.id, 'ram').done
-    const keys = Object.keys(sanity.docs[0]).filter((k) => k !== '_createdAt').sort()
+    const keys = Object.keys(sanity.docs[0]).filter((k) => k !== '_createdAt' && k !== '_rev').sort() // server-assigned
     expect(keys).toEqual([
       '_id', '_type', 'articleType', 'author', 'bannerImage', 'body', 'excerpt', 'inlineFaq', 'primaryCategory',
       'publishedAt', 'readingTimeMinutes', 'region', 'seo', 'showcaseImage', 'slug', 'title', 'wordCount',
@@ -294,7 +312,7 @@ describe('Sanity-only publishing', () => {
 
   it('exposes only import/re-validate/publish and Sanity re-update/delete (no deploy or live-check actions)', async () => {
     const { pipeline } = await imported()
-    expect(Object.keys(pipeline).sort()).toEqual(['applyReupdate', 'deletePost', 'fetchForReupdate', 'importDoc', 'linkExisting', 'publish', 'revalidate'])
+    expect(Object.keys(pipeline).sort()).toEqual(['applyReupdate', 'deletePost', 'fetchForReupdate', 'importDoc', 'publish', 'revalidate'])
   })
 })
 
@@ -312,47 +330,3 @@ describe('configuration', () => {
   })
 })
 
-describe('linking a Doc to an existing Sanity post (URL already taken)', () => {
-  const LEGACY = 'b9ceece6-1ff6-4ba0-ba6f-7bccef7baec7'
-  const legacyPost = (extra = {}) => ({ _id: LEGACY, _type: 'post', region: 'us', slug: { current: 'ai-radiology-billing-guide' }, title: 'Old', publishedAt: '2026-01-02T00:00:00.000Z', ...extra })
-
-  it('stores the conflicting post on the invalid job so the dashboard can offer the link', async () => {
-    const { job } = await imported({ sanity: mockSanity({ posts: [legacyPost()] }) })
-    expect(job.status).toBe('invalid')
-    expect(job.conflicts).toEqual([{ _id: LEGACY, title: 'Old' }])
-  })
-
-  it('links the job to the existing post without writing to Sanity, then Re-update works on it', async () => {
-    const sanity = mockSanity({ posts: [legacyPost(), { ...legacyPost(), _id: `drafts.${LEGACY}` }] })
-    const { pipeline, job } = await imported({ sanity })
-    const writes = []
-    for (const m of ['createPost', 'updatePost', 'deletePost']) if (sanity[m]) { const orig = sanity[m]; sanity[m] = async (...a) => { writes.push(m); return orig(...a) } }
-
-    const { job: linked, message } = await pipeline.linkExisting(job.id, 'ram')
-    expect(linked).toMatchObject({ status: 'sanity_published', sanityDocumentId: LEGACY, publishedAt: '2026-01-02T00:00:00.000Z', errors: [], conflicts: [] })
-    expect(message).toMatch(/draft changes/)
-    expect(writes).toEqual([])
-
-    const fetched = await pipeline.fetchForReupdate(job.id, 'ram')
-    expect(fetched.pendingUpdate.errors).toEqual([])
-  })
-
-  it('refuses when the URL is only used by a Studio draft', async () => {
-    const draftOnly = { ...legacyPost(), _id: `drafts.${LEGACY}` }
-    const { pipeline, job } = await imported({ sanity: mockSanity({ posts: [draftOnly] }) })
-    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'DRAFT_ONLY' })
-  })
-
-  it('refuses when another history row already tracks that post', async () => {
-    const { pipeline, store, job } = await imported({ sanity: mockSanity({ posts: [legacyPost()] }) })
-    await store.create({ sanityDocumentId: LEGACY, status: 'sanity_published', title: 'Imported earlier', documentId: 'x' })
-    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'ALREADY_TRACKED' })
-  })
-
-  it('refuses when nothing uses the URL any more', async () => {
-    const sanity = mockSanity({ posts: [legacyPost()] })
-    const { pipeline, job } = await imported({ sanity })
-    sanity.findConflicts = async () => []
-    await expect(pipeline.linkExisting(job.id, 'ram')).rejects.toMatchObject({ code: 'NO_CONFLICT' })
-  })
-})

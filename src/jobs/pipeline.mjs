@@ -22,7 +22,6 @@ import { diffPost } from '../sanity/diffPost.mjs'
 import { checkExistingPage } from '../siteCheck.mjs'
 import { renderPreviewHtml, renderFaqHtml, renderSidebarCtaHtml } from '../preview.mjs'
 import { PublisherError } from '../util/misc.mjs'
-import { emptyStages } from './store.mjs'
 
 // Associates a thrown error with which analysis stage was running when it escaped
 // analyzeDocument(), WITHOUT ever touching the error object itself — it must reach
@@ -143,6 +142,7 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
     categoryId,
     tagIds,
     conflicts,
+    existing: resolveExisting(conflicts, fields, blogUrl),
     blogUrl,
     linkMap: links.map,
     imageItems,
@@ -172,6 +172,60 @@ export async function analyzeDocument(docJson, deps, { probe = true } = {}) {
   }
 }
 
+/**
+ * Decides what publishing does with an import whose URL may already exist in Sanity, from the
+ * findConflicts() rows (published + draft documents matching this region+slug, or sitting at its
+ * predictable ID). Identity is the canonical URL: region AND slug — a global post and a US post
+ * with the same slug never match each other (findConflicts filters by region; the predictable ID
+ * encodes the region too).
+ *
+ *  - null                → nothing uses this URL: create a new post (unchanged behaviour)
+ *  - { id, title, hasPublished, hasDraft } → exactly one post (its published and/or draft copy)
+ *                          is this URL: update it in place, keeping its _id
+ *  - { ambiguous, ids, message } → more than one document, or a document at this post's ID whose
+ *                          own slug/region differ: refuse, never pick one arbitrarily
+ */
+export function resolveExisting(conflicts, { region, slug }, blogUrl) {
+  if (!conflicts?.length) return null
+  const byId = new Map()
+  for (const c of conflicts) {
+    const id = String(c._id).replace(/^drafts\./, '')
+    const e = byId.get(id) || { id, title: null, hasPublished: false, hasDraft: false, publishedRev: null, draftRev: null, mismatch: false }
+    if (String(c._id).startsWith('drafts.')) {
+      e.hasDraft = true
+      e.draftRev = c._rev || null
+    } else {
+      e.hasPublished = true
+      e.publishedRev = c._rev || null
+    }
+    e.title = e.title || c.title || null
+    if (c.region !== region || c.slug !== slug) e.mismatch = true
+    byId.set(id, e)
+  }
+  const ids = conflicts.map((c) => c._id)
+  const found = [...byId.values()]
+  if (found.length > 1) {
+    return { ambiguous: true, ids, message: `More than one Sanity post matches ${blogUrl}: ${ids.join(', ')}. Nothing was overwritten — remove the duplicate in Sanity Studio (or change the Slug in the Doc), then Re-validate.` }
+  }
+  const [e] = found
+  if (e.mismatch) {
+    return { ambiguous: true, ids, message: `Sanity document ${ids.join(', ')} sits at this post's ID but its slug or region no longer matches ${blogUrl}. Nothing was overwritten — fix it in Sanity Studio (or change the Slug in the Doc), then Re-validate.` }
+  }
+  const { mismatch, ...target } = e
+  return target
+}
+
+/** Canonical URL identity used for publish reservations (see runPublish). */
+export const reservationKey = (region, slug) => `post:${region}:${slug}`
+
+const existingPostNote = (t) =>
+  `This URL already exists in Sanity as "${t.title || t.id}" (${t.id}). Publishing will overwrite that post's content in place — same document ID and URL; fields this Doc doesn't manage (related posts, reviewer, closing CTA, …) are kept, and so is its publish date unless the Doc has a Publish Date line.` +
+  (!t.hasPublished
+    ? ' It is currently an unpublished Studio draft: publishing publishes it with this Doc\'s content and removes the draft — any unsaved Studio edits to the fields this Doc manages are lost. You will be asked to confirm.'
+    : t.hasDraft
+      ? ' It also has an unpublished Sanity Studio draft. Publishing PERMANENTLY DELETES that draft and any unsaved edits in it (they cannot be recovered). You will be asked to confirm.'
+      : '')
+
 export function createPipeline(deps) {
   const { store, logger, config } = deps
   // Guards pipeline.publish() itself (see below) — a synchronous, single-process lock, kept
@@ -182,6 +236,31 @@ export function createPipeline(deps) {
   const locks = new Set()
   const BUSY_STATUSES = ['importing', 'publishing', 'revalidating', 'reupdate_fetching', 'reupdate_applying', 'deleting']
   const busy = () => new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
+  // How long a publish may hold its URL reservation without renewing it (it renews right before
+  // writing to Sanity). Long enough for slow image uploads; short enough that a crashed publish
+  // frees the URL soon. A job's own retry can always re-take its reservation immediately.
+  const reservationTtlMs = deps.reservationTtlMs ?? 15 * 60000
+
+  /**
+   * The existing Sanity post this import will update, or null to create a new one. Adds a
+   * blocking error to `a` (and returns null) when the match is ambiguous, or when another
+   * history row already manages that post — two rows for one post would let Delete on either
+   * remove the other's post, so the explicit Re-update on that row is the way to change it.
+   */
+  async function existingTarget(a, jobId) {
+    const e = a.existing
+    if (!e) return null
+    if (e.ambiguous) {
+      a.errors.unshift(e.message)
+      return null
+    }
+    const other = await store.findBySanityId(e.id)
+    if (other && other.id !== jobId && other.status !== 'deleted') {
+      a.errors.unshift(`${a.blogUrl} is already managed in the publishing history as "${other.title || other.slug || e.id}" (${e.id}). Use Re-update on that entry to change it — its Google Doc is ${other.docUrl}.`)
+      return null
+    }
+    return e
+  }
 
   async function fetchDoc(documentId) {
     return deps.docs.getDocument(documentId)
@@ -219,10 +298,11 @@ export function createPipeline(deps) {
     }
     await store.stage(job.id, 'extract', 'done', `${a.parts.body.length} blocks, ${a.parts.faqs.length} FAQs`)
 
-    if (a.conflicts.length) {
-      a.errors.unshift(
-        `A post already uses this URL (${a.blogUrl}) in Sanity: ${a.conflicts.map((c) => `${c._id}${c.title ? ` "${c.title}"` : ''}`).join(', ')}. Change the slug — existing posts are never overwritten.`,
-      )
+    const target = await existingTarget(a, job.id)
+    if (target) {
+      a.warnings.unshift(existingPostNote(target))
+      a.preview.sanityDocumentId = target.id
+      a.preview.existingPost = target
     }
     // A page that already exists on the website (e.g. a non-Sanity legacy post) must not be shadowed.
     if (a.blogUrl && !a.conflicts.length) {
@@ -239,9 +319,6 @@ export function createPipeline(deps) {
       preview: a.preview,
       errors: a.errors,
       warnings: a.warnings,
-      // Kept so the dashboard can offer "link this Doc to the existing post" (linkExisting below)
-      // instead of a dead end when the URL is already taken in Sanity.
-      conflicts: a.conflicts.map((c) => ({ _id: c._id, title: c.title || null })),
       status: a.errors.length ? 'invalid' : 'ready',
     })
     return a
@@ -290,16 +367,21 @@ export function createPipeline(deps) {
     return store.get(id)
   }
 
+  // Records a publish failure on the job. Every publish failure is retryable: a retry re-runs
+  // validation from scratch, and writes to an existing post are revision-, confirmation- and
+  // reservation-checked again on every attempt.
+  const publishFailer = (id) => async (stage, err) => {
+    await store.stage(id, stage, 'failed', err.message)
+    await store.update(id, { status: 'failed', lastError: { message: err.message, code: err.code || 'ERROR', recoverable: true, stage } })
+    logger.warn('publish failed', { job: id, stage, error: err.message })
+  }
+
   async function runPublish(id, user) {
-    let job = await store.get(id)
-    const fail = async (stage, err) => {
-      await store.stage(id, stage, 'failed', err.message)
-      await store.update(id, {
-        status: 'failed',
-        lastError: { message: err.message, code: err.code || 'ERROR', recoverable: err.code !== 'DUPLICATE', stage },
-      })
-      logger.warn('publish failed', { job: id, stage, error: err.message })
-    }
+    const stored = await store.get(id)
+    // Snapshot: the JSON store returns its live object, and the confirmation must be the one
+    // that was in place when this run started.
+    const job = { ...stored, publishConfirm: stored.publishConfirm ? { ...stored.publishConfirm } : null }
+    const fail = publishFailer(id)
 
     // 1. Fresh copy of the document; it must be the version that was previewed.
     await store.stage(id, 'fetch', 'running')
@@ -324,18 +406,60 @@ export function createPipeline(deps) {
     }
     await store.stage(id, 'extract', 'done')
     await store.stage(id, 'validate', 'running')
-    const docId = postDocumentId(a.fields.region, a.fields.slug)
+
+    // Reserve the canonical URL before deciding anything about who owns it: from here until
+    // ownership (sanityDocumentId) is recorded below, no other job can publish this URL, so the
+    // ownership check in existingTarget() can't race another publish. Released in `finally`.
+    const key = a.fields.region && a.fields.slug ? reservationKey(a.fields.region, a.fields.slug) : null
+    if (key) {
+      const r = await store.reserve(key, id, reservationTtlMs)
+      if (!r.acquired) {
+        return fail('validate', new PublisherError(`Another publish for ${a.blogUrl} is running right now (job ${r.holder}). Nothing was written. Wait for it to finish, then retry.`, { code: 'URL_BUSY', recoverable: true }))
+      }
+    }
+    try {
+      return await publishReserved(id, user, job, a, key)
+    } finally {
+      if (key) await store.releaseReservation(key, id)
+    }
+  }
+
+  async function publishReserved(id, user, job, a, key) {
+    const fail = publishFailer(id)
+    // Right before any Sanity write: still ours? If the reservation expired and another job took
+    // it over, stop without writing — that job now owns the URL.
+    const stillReserved = async () => !key || (await store.renewReservation(key, id, reservationTtlMs))
+    const lost = () => new PublisherError(`This publish took longer than its ${Math.round(reservationTtlMs / 60000)}-minute reservation on ${a.blogUrl}, and another job may now be publishing it. Nothing was written. Retry.`, { code: 'RESERVATION_LOST', recoverable: true })
+
+    let docId = postDocumentId(a.fields.region, a.fields.slug)
     let adopt = null
+    let target = null
     if (a.conflicts.length) {
       // Crash recovery: this job started creating exactly this document and died before recording it.
       const started = job.createAttemptAt ? new Date(job.createAttemptAt).getTime() : 0
       const mine = a.conflicts.length === 1 && a.conflicts[0]._id === docId && started && new Date(a.conflicts[0]._createdAt).getTime() >= started - 60000 && a.conflicts[0].title === a.fields.title
       if (mine) adopt = a.conflicts[0]
-      else a.errors.unshift(`A post already uses ${a.blogUrl} in Sanity (${a.conflicts.map((c) => c._id).join(', ')}). Nothing was overwritten.`)
+      else {
+        // The URL already exists: update that post in place (same _id), or refuse if ambiguous.
+        target = await existingTarget(a, id)
+        if (target) docId = target.id
+      }
+    }
+    // What the user saw and confirmed must still be what is there: an existing post that
+    // appeared, disappeared or was replaced since the preview needs a fresh preview first.
+    const expected = job.preview?.existingPost || null
+    if (!adopt && !a.errors.length && (target?.id || null) !== (expected?.id || null)) {
+      a.errors.unshift(
+        target
+          ? `${a.blogUrl} now exists in Sanity (${target.id}), but the preview was for a new post. Nothing was written. Click Re-validate to review the update, then publish.`
+          : `The post this preview would update (${expected.id}) is no longer in Sanity. Nothing was written. Click Re-validate, then publish.`,
+      )
+      a.existing = { ...(a.existing || {}), changed: true }
     }
     if (a.errors.length) {
       await store.update(id, { errors: a.errors, warnings: a.warnings })
-      return fail('validate', new PublisherError(a.errors[0], { code: a.conflicts.length ? 'DUPLICATE' : 'INVALID' }))
+      const code = a.existing?.ambiguous ? 'AMBIGUOUS' : a.existing?.changed ? 'TARGET_CHANGED' : 'INVALID'
+      return fail('validate', new PublisherError(a.errors[0], { code, recoverable: true }))
     }
     await store.stage(id, 'validate', 'done')
 
@@ -357,22 +481,34 @@ export function createPipeline(deps) {
       if (pt.errors.length) return fail('convert', new PublisherError(pt.errors.join(' · '), { code: 'CONVERT_FAILED' }))
       await store.stage(id, 'convert', 'done', `${pt.body.length} blocks`)
 
-      // 6. Create (published ID → published document)
-      await store.stage(id, 'create', 'running')
+      // 6. Create (published ID → published document), or update the existing post in place.
+      await store.stage(id, 'create', 'running', target ? `Updating existing post ${docId}` : '')
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
-      await store.update(id, { createAttemptAt: new Date().toISOString() })
-      try {
-        await deps.sanity.createPost(doc)
-      } catch (err) {
-        return fail('create', err)
+      if (!(await stillReserved())) return fail('create', lost())
+      if (target) {
+        try {
+          await updateExisting(id, job, docId, doc, a.fields, expected)
+        } catch (err) {
+          return fail('create', err)
+        }
+        await store.stage(id, 'create', 'done', `Updated existing post ${docId}`)
+      } else {
+        await store.update(id, { createAttemptAt: new Date().toISOString() })
+        try {
+          await deps.sanity.createPost(doc)
+        } catch (err) {
+          return fail('create', err)
+        }
+        await store.stage(id, 'create', 'done', doc._id)
       }
-      await store.stage(id, 'create', 'done', doc._id)
     } else {
       for (const k of ['images', 'convert']) await store.stage(id, k, 'skipped', 'Already done by an earlier attempt')
       await store.stage(id, 'create', 'done', `${docId} (recovered from an earlier attempt)`)
     }
 
     // 7. Confirm it is visible to the published perspective (what the website build reads).
+    // Ownership (sanityDocumentId) is recorded on every path below before the reservation is
+    // released by runPublish's `finally`.
     await store.stage(id, 'publish', 'running')
     let published = null
     try {
@@ -387,7 +523,7 @@ export function createPipeline(deps) {
       return fail('publish', new PublisherError('Sanity accepted the document but it is not readable as published yet. Retry in a minute.', { code: 'PUBLISH_CHECK', recoverable: true }))
     }
     await store.stage(id, 'publish', 'done', 'Published in Sanity')
-    job = await store.update(id, {
+    await store.update(id, {
       sanityDocumentId: docId,
       title: a.fields.title,
       slug: a.fields.slug,
@@ -397,8 +533,73 @@ export function createPipeline(deps) {
       publishedBy: user,
       status: 'sanity_published',
       lastError: null,
+      publishConfirm: null,
+      ...(target ? { updatedExistingPost: true } : {}),
     })
-    logger.info('sanity published', { job: id, docId, user })
+    logger.info('sanity published', { job: id, docId, user, updatedExisting: Boolean(target) })
+  }
+
+  /**
+   * Writes an import into the existing post `id` (resolved by resolveExisting during validate).
+   * Re-reads both copies right before writing and refuses unless:
+   *  - each still is this exact URL (a document renamed or moved meanwhile is never overwritten);
+   *  - the published copy is still at the revision the preview showed (newer Studio edits are
+   *    never overwritten — Re-validate shows them first);
+   *  - any Studio draft is exactly the revision the user confirmed discarding. A draft that
+   *    appeared or changed after the confirmation stops the publish and asks again.
+   * The write itself repeats the revision checks atomically (ifRevisionID, see sanityGateway).
+   * Patches only the importer-managed fields (same mapping as Re-update); the post keeps its
+   * publishedAt unless the Doc gives a Publish Date.
+   */
+  async function updateExisting(jobId, job, id, doc, fields, expected) {
+    const [published, draft] = await Promise.all([deps.sanity.getFullPost(id), deps.sanity.getFullPost(`drafts.${id}`)])
+    const live = published || draft
+    if (!live) throw new PublisherError(`The existing post ${id} is no longer in Sanity. Nothing was written. Click Re-validate, then publish again.`, { code: 'TARGET_CHANGED', recoverable: true })
+    for (const d of [published, draft]) {
+      if (d && (d.region !== fields.region || d.slug?.current !== fields.slug)) {
+        throw new PublisherError(`${d._id} no longer has this post's slug/region (it changed in Sanity). Nothing was overwritten — click Re-validate.`, { code: 'TARGET_CHANGED', recoverable: true })
+      }
+    }
+    if (Boolean(published) !== Boolean(expected?.hasPublished) || (published && (published._rev || null) !== (expected.publishedRev || null))) {
+      throw new PublisherError(`${id} was changed in Sanity after the preview${published ? '' : ' (its published copy was removed)'}. Nothing was overwritten. Click Re-validate to review the latest version, then publish.`, { code: 'REVISION_CHANGED', recoverable: true })
+    }
+    if (draft && job.publishConfirm?.discardDraftRev !== draft._rev) {
+      // Never delete a draft the user hasn't confirmed at this exact revision. Refresh the
+      // preview so the next attempt's confirmation names it.
+      const existingPost = { ...expected, hasDraft: true, draftRev: draft._rev }
+      await store.update(jobId, {
+        preview: { ...job.preview, existingPost },
+        warnings: [existingPostNote(existingPost), ...(job.warnings || []).filter((w) => !w.startsWith('This URL already exists in Sanity'))],
+      })
+      throw new PublisherError(
+        `${expected?.hasDraft ? 'The Sanity Studio draft of this post changed after you confirmed' : 'A Sanity Studio draft of this post appeared after the preview'}. Publishing would permanently discard its unsaved edits, so nothing was written. Click "Retry publish" to review and confirm.`,
+        { code: 'DRAFT_CONFIRMATION_REQUIRED', recoverable: true },
+      )
+    }
+    // M2: keep the post's existing publish date unless the Doc sets one explicitly.
+    if (!fields.publishedAt && live.publishedAt) doc.publishedAt = live.publishedAt
+    // Template: same rule as Re-update — a "Template: Default" line clears the field.
+    const unset = fields.templateFromDoc && fields.templateVariant === 'default' && live.templateVariant ? ['templateVariant'] : []
+    if (published) await deps.sanity.updatePost(id, doc, { unset, ifRevisionID: published._rev, discardDraftRev: draft ? draft._rev : undefined })
+    else await deps.sanity.publishDraft(id, draft, doc, { unset })
+  }
+
+  /**
+   * Stores what the user confirmed in the Publish dialog — which Studio draft revision (if any)
+   * may be discarded. Read by updateExisting(); a draft at any other revision is never deleted.
+   */
+  async function recordPublishConfirmation(id, user, { discardDraftRev = null } = {}) {
+    if (discardDraftRev !== null && (typeof discardDraftRev !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(discardDraftRev))) {
+      throw new PublisherError('Invalid draft confirmation.', { code: 'BAD_REQUEST', status: 400 })
+    }
+    const job = await store.get(id)
+    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
+    // Never change the confirmation under a publish that is already running.
+    if (BUSY_STATUSES.includes(job.status) || locks.has(id)) throw new PublisherError('Publishing is already running for this blog.', { code: 'BUSY', status: 409 })
+    // Same rules publish itself applies — never write a confirmation onto a job that can't publish.
+    const problem = checkPublishable(job)
+    if (problem) throw problem
+    await store.update(id, { publishConfirm: { discardDraftRev, by: user, at: new Date().toISOString() } })
   }
 
   /**
@@ -617,14 +818,17 @@ export function createPipeline(deps) {
         status: priorStatus,
         title: a.fields.title,
         region: a.fields.region,
-        sanityDocumentId: doc._id,
+        // Only a region change moves the post to a new ID (doc._id, see migratePost). An in-place
+        // patch keeps the document it patched — which need not be the predictable post-<region>-<slug>
+        // ID (posts made in Studio, imported from Sanity, or updated in place by an import).
+        sanityDocumentId: regionChanged ? doc._id : job.sanityDocumentId,
         blogUrl: a.blogUrl,
         pendingUpdate: null,
         lastUpdatedAt: new Date().toISOString(),
         lastUpdatedBy: user,
         updateHistory: [...(job.updateHistory || []), { at: new Date().toISOString(), by: user, status: 'applied' }],
       })
-      logger.info('blog re-updated', { job: id, docId: doc._id, user, regionChanged })
+      logger.info('blog re-updated', { job: id, docId: regionChanged ? doc._id : job.sanityDocumentId, user, regionChanged })
       // The old URL isn't touched automatically — this tool never writes to the website repo
       // (where public/.htaccess lives) — so the exact redirect line to add by hand is handed
       // back here instead, the same way the website's own existing region-change redirects
@@ -718,64 +922,11 @@ export function createPipeline(deps) {
     }
   }
 
-  /**
-   * The Doc's URL is already taken by a post created outside this tool (e.g. in Sanity Studio).
-   * Publishing would never overwrite it, so instead link this job to that existing document —
-   * nothing in Sanity is written here. Afterwards the job is an ordinary published row, and
-   * changes reach Sanity only through Re-update, which shows a diff and needs confirmation.
-   */
-  async function linkExisting(id, user) {
-    const job = await store.get(id)
-    if (!job) throw new PublisherError('Job not found.', { code: 'NOT_FOUND', status: 404 })
-    if (job.sanityDocumentId) throw new PublisherError('This blog is already linked to a Sanity post — use Re-update.', { code: 'ALREADY_LINKED', status: 409 })
-    if (BUSY_STATUSES.includes(job.status)) throw busy()
-    if (!job.documentId || !job.slug || !job.region) throw new PublisherError('Import the Google Doc first, so its Slug and Region are known.', { code: 'NOT_IMPORTED', status: 409 })
-
-    const conflicts = (await deps.sanity.findConflicts(job.region, job.slug)) || []
-    const ids = [...new Set(conflicts.map((c) => String(c._id).replace(/^drafts\./, '')))]
-    if (!ids.length) throw new PublisherError('No Sanity post uses this URL any more. Click Re-validate, then publish normally.', { code: 'NO_CONFLICT', status: 409 })
-    if (ids.length > 1) throw new PublisherError(`More than one Sanity post uses this URL (${ids.join(', ')}). Remove the duplicate in Sanity Studio first.`, { code: 'AMBIGUOUS', status: 409 })
-    const sanityId = ids[0]
-    const post = await deps.sanity.getFullPost(sanityId)
-    if (!post) {
-      throw new PublisherError(`Only an unpublished Sanity Studio draft (drafts.${sanityId}) uses this URL. Publish or delete that draft in Studio first, or change the Slug in the Doc.`, { code: 'DRAFT_ONLY', status: 409 })
-    }
-    const other = await store.findBySanityId(sanityId)
-    if (other && other.id !== id && other.status !== 'deleted') {
-      throw new PublisherError(`This Sanity post is already in the history as "${other.title || other.slug}". Use Re-update on that row instead (its Google Doc is ${other.docUrl}).`, { code: 'ALREADY_TRACKED', status: 409 })
-    }
-
-    const now = new Date().toISOString()
-    const stages = emptyStages()
-    for (const k of Object.keys(stages)) stages[k] = { ...stages[k], state: 'skipped', message: 'Linked to existing Sanity post', at: now }
-    const linked = await store.claim(id, [job.status], {
-      status: 'sanity_published',
-      sanityDocumentId: sanityId,
-      slug: post.slug?.current || job.slug,
-      region: post.region || job.region,
-      publishedAt: post.publishedAt || null,
-      linkedExisting: { at: now, by: user },
-      errors: [],
-      conflicts: [],
-      lastError: null,
-      stages,
-    })
-    if (!linked) throw busy()
-    logger.info('linked to existing sanity post', { job: id, sanityId, user })
-    const hasStudioDraft = conflicts.some((c) => c._id === `drafts.${sanityId}`)
-    return {
-      job: linked,
-      message: hasStudioDraft
-        ? `Linked to ${sanityId}. Note: Sanity Studio also has unsaved draft changes for this post — publishing that draft in Studio later would replace what Re-update writes.`
-        : `Linked to ${sanityId}.`,
-    }
-  }
-
-  const api = { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost, linkExisting }
+  const api = { importDoc, revalidate, publish, fetchForReupdate, applyReupdate, deletePost }
   // Non-enumerable: available to src/inngest/functions.mjs (which reuses this same business
   // logic inside durable, cross-instance-safe Inngest functions) without appearing in
   // Object.keys(pipeline) — the pipeline's public surface, asserted by a test, stays unchanged.
-  for (const [name, fn] of Object.entries({ runAnalysis, runPublish, createImportJob, checkPublishable, resetStagesForPublish, confirmAlreadyPublished })) {
+  for (const [name, fn] of Object.entries({ runAnalysis, runPublish, createImportJob, checkPublishable, resetStagesForPublish, confirmAlreadyPublished, recordPublishConfirmation })) {
     Object.defineProperty(api, name, { value: fn, enumerable: false })
   }
   return api

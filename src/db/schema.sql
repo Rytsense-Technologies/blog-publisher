@@ -42,3 +42,15 @@ CREATE TABLE IF NOT EXISTS publisher_rate_limits (
 
 CREATE INDEX IF NOT EXISTS publisher_rate_limits_window_start_idx
   ON publisher_rate_limits (window_start);
+
+-- Publishing reservations (src/jobs/neonStore.mjs reserve/renewReservation/releaseReservation):
+-- at most one job at a time may publish to a canonical post URL. `key` is
+-- "post:<region>:<slug>", `owner` the job id. A row is free to take over once expires_at has
+-- passed (a crashed publish never blocks a URL forever). Additive and idempotent: safe to apply
+-- to an existing database before deploying the code that uses it.
+CREATE TABLE IF NOT EXISTS publisher_reservations (
+  key TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  acquired_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL
+);

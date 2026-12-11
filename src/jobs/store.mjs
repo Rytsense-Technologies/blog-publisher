@@ -142,6 +142,38 @@ export function createJobStore(dataDir) {
     findBySanityId(sanityId) {
       return Object.values(data.jobs).find((j) => j.sanityDocumentId === sanityId) || null
     },
+    /**
+     * URL reservations for publishing (see pipeline.mjs runPublish): at most one job at a time
+     * may write a given canonical URL (`post:<region>:<slug>`). Synchronous check-and-set — atomic
+     * within this single process, which is the only way the JSON store is ever used. Same
+     * contract as the Neon store's versions below.
+     *  - reserve: acquired if free, already ours (re-entrant: a job's own retry), or expired.
+     *  - renewReservation: extends it only while it is still ours.
+     *  - releaseReservation: removes it only if it is ours.
+     */
+    reserve(key, owner, ttlMs) {
+      const now = Date.now()
+      data.reservations = data.reservations || {}
+      const cur = data.reservations[key]
+      if (cur && cur.owner !== owner && Date.parse(cur.expiresAt) > now) return { acquired: false, holder: cur.owner, expiresAt: cur.expiresAt }
+      data.reservations[key] = { owner, acquiredAt: cur?.owner === owner ? cur.acquiredAt : new Date(now).toISOString(), expiresAt: new Date(now + ttlMs).toISOString() }
+      persist()
+      return { acquired: true }
+    },
+    renewReservation(key, owner, ttlMs) {
+      const cur = data.reservations?.[key]
+      if (!cur || cur.owner !== owner) return false
+      cur.expiresAt = new Date(Date.now() + ttlMs).toISOString()
+      persist()
+      return true
+    },
+    releaseReservation(key, owner) {
+      const cur = data.reservations?.[key]
+      if (!cur || cur.owner !== owner) return false
+      delete data.reservations[key]
+      persist()
+      return true
+    },
     flush: () => writing,
   }
 }
