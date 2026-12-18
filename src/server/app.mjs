@@ -279,8 +279,9 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
       if (url.pathname === '/api/sanity/import' && req.method === 'POST') {
         if (!sanityImport) throw new PublisherError('Sanity import is not configured.', { status: 503 })
         await limit('import', user)
+        // Type-checked in importFromSanity (a string Sanity post id); never coerced here.
         const { sanityId } = await readJson(req)
-        const job = await sanityImport.importFromSanity(String(sanityId || ''), user)
+        const job = await sanityImport.importFromSanity(sanityId, user)
         return send(res, 200, summarize(job))
       }
 
