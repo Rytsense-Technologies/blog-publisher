@@ -65,6 +65,7 @@ describe('vercel.json headers (H1: static assets get the same security headers a
       { source: '/api/login', destination: '/api/index' },
       { source: '/api/logout', destination: '/api/index' },
       { source: '/api/blog/:path*', destination: '/api/index' },
+      { source: '/api/sanity/:path*', destination: '/api/index' },
       { source: '/healthz', destination: '/api/index' },
       { source: '/format', destination: '/api/index' },
     ])
