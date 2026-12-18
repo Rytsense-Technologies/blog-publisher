@@ -797,9 +797,8 @@ export function createPipeline(deps) {
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
 
       // Template: a Template line in the Doc wins (Default clears the field, like every
-      // default post); no Template line leaves the post's current template as it is. Only
-      // relevant to the in-place patch below — migratePost creates `doc` fresh, so there is
-      // nothing stale on it to unset.
+      // default post); no Template line leaves the post's current template as it is. Applies to
+      // both the in-place patch and migratePost (which carries the old document's fields over).
       const unset = a.fields.templateFromDoc && a.fields.templateVariant === 'default' && existing.templateVariant ? ['templateVariant'] : []
       // Snapshot before store.update() below — for the JSON store, `job` is the SAME object the
       // store holds internally, so that call mutates `job.region` in place too; reading it after
@@ -808,8 +807,12 @@ export function createPipeline(deps) {
       try {
         // A region change can't be a patch — the document ID itself changes (it encodes
         // region+slug) — so it moves to a new document instead (see sanityGateway.migratePost).
-        if (regionChanged) await deps.sanity.migratePost(job.sanityDocumentId, doc)
-        else await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
+        // Both writes are revision-guarded against `existing` (read just above): a Studio edit
+        // made after that read makes Sanity reject the write instead of silently losing it.
+        if (regionChanged) {
+          const draft = await deps.sanity.getFullPost(`drafts.${job.sanityDocumentId}`)
+          await deps.sanity.migratePost(job.sanityDocumentId, doc, { base: existing, ifRevisionID: existing._rev, draftRev: draft?._rev, unset })
+        } else await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset, ifRevisionID: existing._rev })
       } catch (err) {
         fail(err.message, err.code)
       }

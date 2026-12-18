@@ -140,11 +140,24 @@ export function mockSanity({ authors = [{ _id: 'author-ram', name: 'Ramkumar Pic
     /** Fake of sanityGateway's migratePost: create the new doc, then remove the old one — same
      * all-or-nothing contract the real Sanity transaction gives (here, just sequential since
      * nothing in the fake can fail partway on its own). */
-    async migratePost(oldId, newDoc) {
+    async migratePost(oldId, newDoc, { base, ifRevisionID, draftRev, unset = [] } = {}) {
       calls.migrate++
+      s.lastMigrate = { oldId, newDoc, base, ifRevisionID, draftRev, unset }
       if (s.failMigrate) throw s.failMigrate
+      if (s.beforeCommit) await s.beforeCommit({ id: oldId })
       if (docs.some((d) => d._id === newDoc._id)) throw new PublisherError(`A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`, { code: 'DUPLICATE', status: 409 })
-      docs.push({ ...newDoc, _rev: nextRev(), _createdAt: new Date().toISOString() })
+      // Revision guards, like the real transaction: a copy edited since it was read aborts everything.
+      const old = docs.find((d) => d._id === oldId)
+      const draft = docs.find((d) => d._id === `drafts.${oldId}`)
+      if (ifRevisionID && (!old || old._rev !== ifRevisionID)) throw revisionChanged(oldId)
+      if (draftRev && (!draft || draft._rev !== draftRev)) throw revisionChanged(oldId)
+      let created = { ...newDoc }
+      if (base) {
+        const { _id: _o, _rev, _createdAt, _updatedAt, ...baseFields } = base
+        created = { ...baseFields, ...newDoc }
+        for (const f of unset) if (f === 'templateVariant' && !(f in newDoc)) delete created[f]
+      }
+      docs.push({ ...created, _rev: nextRev(), _createdAt: new Date().toISOString() })
       for (let i = docs.length - 1; i >= 0; i--) {
         if (docs[i]._id === oldId || docs[i]._id === `drafts.${oldId}`) docs.splice(i, 1)
       }
