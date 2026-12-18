@@ -269,7 +269,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 200, await pipeline.revalidate(String(id || '')))
       }
       if (url.pathname === '/api/blog/history' && req.method === 'GET') {
-        return send(res, 200, { jobs: (await store.list()).slice(0, 200).map(summarize) })
+        return send(res, 200, { jobs: (await store.list({ limit: 200 })).slice(0, 200).map(summarize) })
       }
 
       if (url.pathname === '/api/sanity/posts' && req.method === 'GET') {

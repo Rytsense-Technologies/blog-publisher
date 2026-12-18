@@ -105,7 +105,8 @@ export function createFakeSql() {
       return row ? [{ payload: row.payload }] : []
     }
     if (text.includes('SELECT payload FROM publisher_jobs ORDER BY')) {
-      return [...jobs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at)).map((r) => ({ payload: r.payload }))
+      const sorted = [...jobs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at)).map((r) => ({ payload: r.payload }))
+      return text.includes('LIMIT') ? sorted.slice(0, values[0]) : sorted
     }
     if (text.includes('SELECT 1 FROM publisher_jobs WHERE id =')) {
       return jobs.has(values[0]) ? [{ '?column?': 1 }] : []
