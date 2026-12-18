@@ -8,7 +8,7 @@
 import { describe, it, expect } from 'vitest'
 import { setup } from './fixtures/mocks.mjs'
 import { sampleBlogDoc } from './fixtures/docs.mjs'
-import { createImportHandler, createPublishHandler } from '../src/inngest/functions.mjs'
+import { createImportHandler, createPublishHandler, createFailureHandler } from '../src/inngest/functions.mjs'
 
 const DOC_URL = 'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit'
 const fakeStep = { run: (name, fn) => fn() }
@@ -200,6 +200,51 @@ describe('Inngest publish handler', () => {
       // exactly what happened (and stays redacted even though nothing secret was in this message).
       expect(logs.some((l) => l.msg.includes('recovery update failed'))).toBe(true)
       expect(t.sanity.calls.create).toBe(0)
+    })
+  })
+
+  describe('a run that dies without recording an outcome never leaves the job stuck', () => {
+    const quiet = { info() {}, warn() {}, error() {} }
+
+    it('a retry of the same run (attempt > 0) that finds the job still "publishing" marks it failed and retryable', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const ready = await readyJob(t)
+      await t.store.claim(ready.id, [ready.status], { status: 'publishing', lastError: null }) // left by a killed attempt
+      const publishHandler = createPublishHandler({ pipeline: t.pipeline, store: t.store, logger: quiet })
+      const result = await publishHandler({ event: { data: { jobId: ready.id, user: 'ram' } }, step: fakeStep, attempt: 1 })
+      expect(result).toMatchObject({ skipped: true, reason: 'INTERRUPTED' })
+      const after = t.store.get(ready.id)
+      expect(after.status).toBe('failed')
+      expect(after.lastError).toMatchObject({ code: 'INTERRUPTED', recoverable: true })
+      expect(t.sanity.calls.create).toBe(0)
+    })
+
+    it('onFailure (all retries used up) marks a job still in its busy status failed, and leaves any other job alone', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      const job = await t.pipeline.createImportJob(DOC_URL, 'ram')
+      expect(job.status).toBe('importing')
+      const onFailure = createFailureHandler({ store: t.store, logger: quiet }, { busyStatus: 'importing', stage: 'import' })
+      await onFailure({ event: { data: { event: { data: { jobId: job.id } } } }, error: new Error('Neon unreachable') })
+      expect(t.store.get(job.id).status).toBe('failed')
+      expect(t.store.get(job.id).lastError).toMatchObject({ code: 'CRASH', recoverable: true, stage: 'import' })
+
+      const ready = await readyJob(t)
+      const onPublishFailure = createFailureHandler({ store: t.store, logger: quiet }, { busyStatus: 'publishing', stage: 'unknown' })
+      await onPublishFailure({ event: { data: { event: { data: { jobId: ready.id } } } }, error: new Error('x') })
+      expect(t.store.get(ready.id).status).toBe('ready') // not busy: untouched
+    })
+
+    it('the import handler throws (so Inngest retries) when its own recovery write fails', async () => {
+      const t = setup({ docJson: sampleBlogDoc() })
+      t.docs.getDocument = async () => {
+        throw new Error('fetch failed')
+      }
+      const job = await t.pipeline.createImportJob(DOC_URL, 'ram')
+      t.store.update = () => {
+        throw new Error('recovery write failed')
+      }
+      const importHandler = createImportHandler({ pipeline: t.pipeline, store: t.store, logger: quiet })
+      await expect(importHandler({ event: { data: { jobId: job.id } }, step: fakeStep })).rejects.toThrow(/recovery write failed/)
     })
   })
 
