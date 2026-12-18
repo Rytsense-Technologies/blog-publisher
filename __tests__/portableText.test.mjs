@@ -103,6 +103,12 @@ describe('Portable Text conversion (richBody)', () => {
     expect(classifyHref('javascript:alert(1)', format).kind).toBe('invalid')
   })
 
+  it('rejects protocol-relative links (they would point a CTA button at another host)', () => {
+    expect(classifyHref('//evil.example/x', format).kind).toBe('invalid')
+    expect(classifyHref('/\\evil.example/x', format).kind).toBe('invalid')
+    expect(classifyHref('/contact-us/', format).kind).toBe('site')
+  })
+
   it('classifies post links for the vertical regions (HVAC, NEMT, Home Services)', () => {
     expect(classifyHref('https://rytsensetech.com/hvac/blog/x-y/', format)).toMatchObject({ kind: 'post', region: 'hvac', slug: 'x-y' })
     expect(classifyHref('https://rytsensetech.com/nemt/blog/x-y/', format)).toMatchObject({ kind: 'post', region: 'nemt', slug: 'x-y' })

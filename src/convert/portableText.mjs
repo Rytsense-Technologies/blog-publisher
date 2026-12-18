@@ -27,6 +27,10 @@ const LINKABLE_DECORATORS = ['strong', 'em']
 export function classifyHref(rawHref, format, siteRoutes = null) {
   const href = String(rawHref || '').trim()
   if (/^(mailto|tel):/i.test(href)) return { kind: 'external', href }
+  // Protocol-relative ("//host/…", and "/\host/…", which browsers read the same way) would pass
+  // the leading-"/" site check below, yet CTA buttons publish the raw href — a link to another
+  // host. Only http(s), mailto/tel and real relative paths are accepted.
+  if (/^[\\/]{2}/.test(href)) return { kind: 'invalid', href }
   let url
   try {
     url = new URL(href, format.siteOrigin)
