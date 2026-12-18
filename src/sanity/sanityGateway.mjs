@@ -284,17 +284,38 @@ export function createSanityGateway(settings, { client } = {}) {
 
     /**
      * Moves a published post to a new region. The document ID encodes region+slug (see
-     * postDocumentId), so a region change can't be a patch — it creates `newDoc` under its new
+     * postDocumentId), so a region change can't be a patch — it creates the post under its new
      * ID and deletes `oldId` (plus its draft) in one Sanity transaction, so this can never
      * half-succeed (both happen, or neither does).
+     *
+     * `base` (the old document as read just before) keeps every field the importer doesn't manage
+     * (related posts, reviewer, closing CTA, …): the new document is `base` with `newDoc`'s fields
+     * on top, the same rule publishDraft uses. `ifRevisionID` (the old document's revision) and
+     * `draftRev` (its Studio draft's revision, if one was read) make the transaction abort instead
+     * of deleting a copy that was edited in Studio after it was read.
      */
-    async migratePost(oldId, newDoc) {
+    async migratePost(oldId, newDoc, { base, ifRevisionID, draftRev, unset = [] } = {}) {
+      let created = newDoc
+      if (base) {
+        const { _id: _oldId, _rev, _createdAt, _updatedAt, ...baseFields } = base
+        created = { ...baseFields, ...newDoc }
+        for (const f of unset) if (f === 'templateVariant' && !(f in newDoc)) delete created[f]
+      }
       try {
-        return await client.transaction().create(newDoc).delete(oldId).delete(`drafts.${oldId}`).commit()
+        let tx = client.transaction().create(created)
+        if (ifRevisionID) tx = tx.patch(oldId, { ifRevisionID, unset: [REVISION_GUARD_FIELD] })
+        tx = tx.delete(oldId)
+        if (draftRev) tx = tx.patch(`drafts.${oldId}`, { ifRevisionID: draftRev, unset: [REVISION_GUARD_FIELD] })
+        return await tx.delete(`drafts.${oldId}`).commit()
       } catch (err) {
         const status = err?.statusCode || err?.response?.statusCode
         if (status === 409) {
-          throw new PublisherError(`A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`, { code: 'DUPLICATE', status: 409 })
+          throw new PublisherError(
+            ifRevisionID
+              ? `Could not move the post to ${newDoc._id}: either a post with that ID already exists, or ${oldId} (or its Studio draft) changed in Sanity after it was read. Nothing was changed. Fetch the latest content again, then apply.`
+              : `A post with ID ${newDoc._id} already exists in Sanity. Nothing was changed.`,
+            { code: ifRevisionID ? 'REVISION_CHANGED' : 'DUPLICATE', status: 409, recoverable: Boolean(ifRevisionID) },
+          )
         }
         return wrap('region migration', () => Promise.reject(err))
       }

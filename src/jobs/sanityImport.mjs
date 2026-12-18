@@ -7,11 +7,18 @@
  * Only ever reads Sanity and writes Google Drive/Docs. Never calls
  * sanity.createPost/updatePost/deletePost — publishing/editing/deleting stay pipeline.mjs's job.
  */
+import crypto from 'node:crypto'
 import { buildDocPlan } from '../convert/fromPortableText.mjs'
 import { writeDocContent } from '../google/docWriter.mjs'
 import { postUrl } from '../parse/meta.mjs'
 import { emptyStages } from './store.mjs'
 import { PublisherError, withRetries } from '../util/misc.mjs'
+
+// Published Sanity document ids only (drafts are never imported — see sanityGateway.listPosts).
+const SANITY_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/
+// How long one import may hold its per-post lock. Long enough for creating + writing a Doc;
+// short enough that a crashed import frees the post soon.
+const IMPORT_LOCK_TTL_MS = 10 * 60000
 
 export function createSanityImport(deps) {
   const { store, sanity, docs, format, config, logger } = deps
@@ -24,11 +31,35 @@ export function createSanityImport(deps) {
    * always safe) — rather than creating a duplicate.
    */
   async function importFromSanity(sanityId, user) {
+    if (typeof sanityId !== 'string' || !SANITY_ID.test(sanityId) || sanityId.startsWith('drafts.')) {
+      throw new PublisherError('Invalid Sanity post id.', { code: 'BAD_REQUEST', status: 400 })
+    }
+    // One import per post at a time (across instances: store.reserve is atomic in both stores).
+    // Without it, two concurrent imports of the same post could each find no row and each create
+    // their own Google Doc and history row.
+    const key = `sanity-import:${sanityId}`
+    const owner = crypto.randomUUID()
+    const r = await store.reserve(key, owner, IMPORT_LOCK_TTL_MS)
+    if (!r.acquired) throw new PublisherError('This post is already being imported. Wait a moment, then refresh the history.', { code: 'BUSY', status: 409 })
+    try {
+      return await importLocked(sanityId, user)
+    } finally {
+      try {
+        await store.releaseReservation(key, owner)
+      } catch (err) {
+        // The lock expires by itself (IMPORT_LOCK_TTL_MS); never let this hide the import's result.
+        logger.error('sanity import lock release failed', { sanityId, error: err.message })
+      }
+    }
+  }
+
+  async function importLocked(sanityId, user) {
     let job = await store.findBySanityId(sanityId)
     if (job && !['importing', 'failed'].includes(job.status)) return job
 
     const post = await sanity.getFullPost(sanityId)
     if (!post) throw new PublisherError('That Sanity post could not be found. It may have been deleted.', { code: 'NOT_FOUND', status: 404 })
+    if (post._type !== 'post') throw new PublisherError('That Sanity document is not a blog post.', { code: 'BAD_REQUEST', status: 400 })
 
     const [authorName, categoryName, tagNames] = await Promise.all([
       sanity.getAuthorName(post.author?._ref),

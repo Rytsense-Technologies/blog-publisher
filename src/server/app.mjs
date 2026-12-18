@@ -184,10 +184,14 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
 
       // ── Session
       if (url.pathname === '/api/session' && req.method === 'GET') {
+        const sessionUser = auth.userFromRequest(req)
         return send(res, 200, {
-          user: auth.userFromRequest(req),
+          user: sessionUser,
           authConfigured: auth.enabled,
-          missingSettings: missingSettings(config),
+          // Which server settings are unset is only shown to a signed-in user — not to anyone who
+          // can reach the sign-in page. (If sign-in itself isn't configured, authConfigured says so
+          // and /api/login names the settings.)
+          missingSettings: sessionUser ? missingSettings(config) : [],
           siteOrigin: config.siteOrigin,
         })
       }
@@ -265,7 +269,7 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
         return send(res, 200, await pipeline.revalidate(String(id || '')))
       }
       if (url.pathname === '/api/blog/history' && req.method === 'GET') {
-        return send(res, 200, { jobs: (await store.list()).slice(0, 200).map(summarize) })
+        return send(res, 200, { jobs: (await store.list({ limit: 200 })).slice(0, 200).map(summarize) })
       }
 
       if (url.pathname === '/api/sanity/posts' && req.method === 'GET') {
@@ -279,8 +283,9 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
       if (url.pathname === '/api/sanity/import' && req.method === 'POST') {
         if (!sanityImport) throw new PublisherError('Sanity import is not configured.', { status: 503 })
         await limit('import', user)
+        // Type-checked in importFromSanity (a string Sanity post id); never coerced here.
         const { sanityId } = await readJson(req)
-        const job = await sanityImport.importFromSanity(String(sanityId || ''), user)
+        const job = await sanityImport.importFromSanity(sanityId, user)
         return send(res, 200, summarize(job))
       }
 
@@ -313,7 +318,14 @@ export function createApp({ config, auth, pipeline, store, docs, logger, inngest
             // the actual cross-instance-safe guarantee.
             const problem = pipeline.checkPublishable(job)
             if (problem) throw problem
-            await inngest.send({ name: 'blog/publish.requested', data: { jobId: id, user } })
+            try {
+              await inngest.send({ name: 'blog/publish.requested', data: { jobId: id, user } })
+            } catch (err) {
+              // Nothing was claimed yet (the Inngest function does that), so the job is still in
+              // its publishable status — the user can simply try again.
+              logger.error('inngest dispatch failed for publish', { job: id, user, error: redact(err.message) })
+              throw new PublisherError('Could not schedule publishing. Please try again.', { code: 'DISPATCH_FAILED', status: 503, recoverable: true })
+            }
             logger.info('publish requested (inngest)', { job: id, user })
             return send(res, 202, summarize(job))
           }

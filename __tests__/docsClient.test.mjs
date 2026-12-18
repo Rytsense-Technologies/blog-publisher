@@ -28,6 +28,8 @@ describe('authentication', () => {
         return tokenResponse()
       }
       expect(opts.headers.authorization).toBe('Bearer access-tok')
+      // Unaccepted suggestions must never reach a post: read the doc without them.
+      expect(new URL(url).searchParams.get('suggestionsViewMode')).toBe('PREVIEW_WITHOUT_SUGGESTIONS')
       return Response.json({ title: 'T', body: { content: [] } })
     }
     const c = createDocsClient(CREDS, { fetchImpl })

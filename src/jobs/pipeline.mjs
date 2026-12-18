@@ -21,7 +21,7 @@ import { postDocumentId } from '../sanity/sanityGateway.mjs'
 import { diffPost } from '../sanity/diffPost.mjs'
 import { checkExistingPage } from '../siteCheck.mjs'
 import { renderPreviewHtml, renderFaqHtml, renderSidebarCtaHtml } from '../preview.mjs'
-import { PublisherError } from '../util/misc.mjs'
+import { PublisherError, redact, withRetries } from '../util/misc.mjs'
 
 // Associates a thrown error with which analysis stage was running when it escaped
 // analyzeDocument(), WITHOUT ever touching the error object itself — it must reach
@@ -236,6 +236,18 @@ export function createPipeline(deps) {
   const locks = new Set()
   const BUSY_STATUSES = ['importing', 'publishing', 'revalidating', 'reupdate_fetching', 'reupdate_applying', 'deleting']
   const busy = () => new PublisherError('This job is busy.', { code: 'BUSY', status: 409 })
+  // Recovery write that takes a job back out of a busy status after a failure. Retried, because a
+  // job left in a busy status is refused by every other action (retry, re-update, delete). If it
+  // still fails, that is logged and false is returned; the caller still reports its own error.
+  const recover = async (id, patch) => {
+    try {
+      await withRetries(() => store.update(id, patch))
+      return true
+    } catch (err) {
+      logger.error('recovery update failed — job may be stuck in a busy status', { job: id, error: redact(err?.message) })
+      return false
+    }
+  }
   // How long a publish may hold its URL reservation without renewing it (it renews right before
   // writing to Sanity). Long enough for slow image uploads; short enough that a crashed publish
   // frees the URL soon. A job's own retry can always re-take its reservation immediately.
@@ -339,7 +351,7 @@ export function createPipeline(deps) {
     try {
       await runAnalysis(job)
     } catch (err) {
-      await store.update(job.id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+      if (!(await recover(job.id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } }))) throw err
     }
     return store.get(job.id)
   }
@@ -357,12 +369,12 @@ export function createPipeline(deps) {
     if (BUSY_STATUSES.includes(job.status)) throw busy()
     const claimed = await store.claim(id, [job.status], { status: 'revalidating' })
     if (!claimed) throw busy()
-    for (const k of Object.keys(claimed.stages)) await store.stage(id, k, 'pending')
     try {
+      for (const k of Object.keys(claimed.stages)) await store.stage(id, k, 'pending')
       await runAnalysis(claimed)
       await store.update(id, { lastError: null })
     } catch (err) {
-      await store.update(id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+      if (!(await recover(id, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } }))) throw err
     }
     return store.get(id)
   }
@@ -658,7 +670,8 @@ export function createPipeline(deps) {
     const done = run
       .catch(async (err) => {
         logger.error('publish crashed', { job: id, error: err.message })
-        await store.update(id, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
+        // recover() never throws, so `done` can't become an unhandled rejection (nothing awaits it).
+        await recover(id, { status: 'failed', lastError: { message: err.message, code: 'CRASH', recoverable: true, stage: 'unknown' } })
       })
       .finally(() => locks.delete(id))
     return { job: store.get(id), done }
@@ -727,7 +740,7 @@ export function createPipeline(deps) {
     } finally {
       // Nothing of substance happened — restore the exact pre-claim snapshot (status AND its
       // timestamp), so a failed fetch leaves the entry byte-for-byte as it was.
-      if (!restored) await store.update(id, { status: priorStatus, updatedAt: priorUpdatedAt })
+      if (!restored) await recover(id, { status: priorStatus, updatedAt: priorUpdatedAt })
     }
   }
 
@@ -797,9 +810,8 @@ export function createPipeline(deps) {
       const doc = buildPostDocument({ fields: a.fields, authorId: a.authorId, categoryId: a.categoryId, tagIds: a.tagIds, body: pt.body, inlineFaq: pt.inlineFaq, images: imgs, sidebarCta: a.parts.sidebarCta })
 
       // Template: a Template line in the Doc wins (Default clears the field, like every
-      // default post); no Template line leaves the post's current template as it is. Only
-      // relevant to the in-place patch below — migratePost creates `doc` fresh, so there is
-      // nothing stale on it to unset.
+      // default post); no Template line leaves the post's current template as it is. Applies to
+      // both the in-place patch and migratePost (which carries the old document's fields over).
       const unset = a.fields.templateFromDoc && a.fields.templateVariant === 'default' && existing.templateVariant ? ['templateVariant'] : []
       // Snapshot before store.update() below — for the JSON store, `job` is the SAME object the
       // store holds internally, so that call mutates `job.region` in place too; reading it after
@@ -808,8 +820,12 @@ export function createPipeline(deps) {
       try {
         // A region change can't be a patch — the document ID itself changes (it encodes
         // region+slug) — so it moves to a new document instead (see sanityGateway.migratePost).
-        if (regionChanged) await deps.sanity.migratePost(job.sanityDocumentId, doc)
-        else await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset })
+        // Both writes are revision-guarded against `existing` (read just above): a Studio edit
+        // made after that read makes Sanity reject the write instead of silently losing it.
+        if (regionChanged) {
+          const draft = await deps.sanity.getFullPost(`drafts.${job.sanityDocumentId}`)
+          await deps.sanity.migratePost(job.sanityDocumentId, doc, { base: existing, ifRevisionID: existing._rev, draftRev: draft?._rev, unset })
+        } else await deps.sanity.updatePost(job.sanityDocumentId, doc, { unset, ifRevisionID: existing._rev })
       } catch (err) {
         fail(err.message, err.code)
       }
@@ -837,7 +853,7 @@ export function createPipeline(deps) {
         ? { ...updated, message: `Region changed from "${oldRegion}" to "${a.fields.region}". The post moved to ${a.blogUrl} — add this to the website's public/.htaccess so the old URL redirects there: ${regionChangeRedirectRule(deps.siteOrigin, oldRegion, a.fields.region, job.slug)}` }
         : updated
     } catch (err) {
-      await store.update(id, {
+      await recover(id, {
         status: priorStatus,
         updateHistory: [...(job.updateHistory || []), { at: new Date().toISOString(), by: user, status: 'failed', error: err.message }],
       })
@@ -917,7 +933,7 @@ export function createPipeline(deps) {
     } catch (err) {
       // The delete didn't go through — restore the exact pre-claim snapshot so the entry stays
       // byte-for-byte as it was, not just logically unchanged.
-      await store.update(id, { status: priorStatus, updatedAt: priorUpdatedAt })
+      await recover(id, { status: priorStatus, updatedAt: priorUpdatedAt })
       throw err
     }
   }
