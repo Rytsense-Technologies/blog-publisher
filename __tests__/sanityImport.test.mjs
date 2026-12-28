@@ -66,6 +66,31 @@ describe('importFromSanity', () => {
     await expect(sanityImport.importFromSanity('post-us-missing', 'ram')).rejects.toThrow(/could not be found/)
   })
 
+  it('refuses an id that is not a string, is malformed, or names a draft — before reading Sanity', async () => {
+    const { sanityImport } = makeImporter()
+    for (const bad of [undefined, 42, ['post-us-sample-post'], { $ne: '' }, '', 'drafts.post-us-sample-post', 'a b']) {
+      await expect(sanityImport.importFromSanity(bad, 'ram')).rejects.toMatchObject({ code: 'BAD_REQUEST', status: 400 })
+    }
+  })
+
+  it('refuses a Sanity document that is not a post', async () => {
+    const { sanityImport, t } = makeImporter({ posts: [{ _id: 'author-ram', _type: 'author', name: 'Ram' }] })
+    await expect(sanityImport.importFromSanity('author-ram', 'ram')).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+    expect(t.store.list()).toHaveLength(0)
+  })
+
+  it('two concurrent imports of the same post create one Doc and one history row', async () => {
+    const { t, sanityImport, docsWriter } = makeImporter()
+    const results = await Promise.allSettled([sanityImport.importFromSanity('post-us-sample-post', 'ram'), sanityImport.importFromSanity('post-us-sample-post', 'priya')])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect(results.find((r) => r.status === 'rejected').reason).toMatchObject({ code: 'BUSY', status: 409 })
+    expect(docsWriter.docsCreated).toHaveLength(1)
+    expect(t.store.list()).toHaveLength(1)
+    // The lock is released afterwards: a later import is a normal no-op.
+    const again = await sanityImport.importFromSanity('post-us-sample-post', 'ram')
+    expect(again.status).toBe('sanity_published')
+  })
+
   it('a crash after the Doc is created is resumed on retry — reuses the same Doc, does not duplicate it', async () => {
     const docsWriter = mockDocsWriter()
     const realBatchUpdate = docsWriter.batchUpdate

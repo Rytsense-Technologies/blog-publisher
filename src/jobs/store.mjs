@@ -135,8 +135,10 @@ export function createJobStore(dataDir) {
       persist()
       return result
     },
-    list() {
-      return Object.values(data.jobs).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    /** Newest first; `limit` (optional) caps how many are returned. */
+    list({ limit } = {}) {
+      const all = Object.values(data.jobs).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      return limit ? all.slice(0, limit) : all
     },
     /** The one history row mapped to this Sanity document id, or null — the duplicate-import check. */
     findBySanityId(sanityId) {

@@ -264,6 +264,20 @@ describe('sanityGateway write primitives for in-place updates', () => {
     ])
   })
 
+  it('migratePost keeps the old document’s other fields and guards both copies’ revisions in the same transaction', async () => {
+    const f = fakeClient()
+    const base = { _id: LEGACY, _rev: 'p1', _createdAt: 'c', _updatedAt: 'u', _type: 'post', slug: { current: SLUG }, region: 'global', title: 'Old', reviewer: { _ref: 'a' } }
+    await createSanityGateway({}, { client: f.client }).migratePost(LEGACY, doc, { base, ifRevisionID: 'p1', draftRev: 'd1' })
+    expect(f.ops).toEqual([
+      ['tx.create', { _id: PREDICTABLE, _type: 'post', slug: { current: SLUG }, region: 'us', title: 'New', reviewer: { _ref: 'a' } }],
+      ['tx.patch', LEGACY, { ifRevisionID: 'p1', unset: [REVISION_GUARD_FIELD] }],
+      ['tx.delete', LEGACY],
+      ['tx.patch', `drafts.${LEGACY}`, { ifRevisionID: 'd1', unset: [REVISION_GUARD_FIELD] }],
+      ['tx.delete', `drafts.${LEGACY}`],
+      ['tx.commit'],
+    ])
+  })
+
   it('findConflicts projects revision, region and slug so identity and revisions can be checked', async () => {
     const f = fakeClient()
     await createSanityGateway({}, { client: f.client }).findConflicts('us', SLUG)

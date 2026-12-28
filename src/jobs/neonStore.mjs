@@ -149,8 +149,11 @@ export function createNeonJobStore(sql) {
       }
       return result
     },
-    async list() {
-      const rows = await sql`SELECT payload FROM publisher_jobs ORDER BY created_at DESC`
+    /** Newest first; `limit` (optional) caps how many rows are read — the history page needs 200, not all. */
+    async list({ limit } = {}) {
+      const rows = limit
+        ? await sql`SELECT payload FROM publisher_jobs ORDER BY created_at DESC LIMIT ${limit}`
+        : await sql`SELECT payload FROM publisher_jobs ORDER BY created_at DESC`
       return rows.map((r) => r.payload)
     },
     /** The one history row mapped to this Sanity document id, or null — the duplicate-import check. */

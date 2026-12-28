@@ -170,6 +170,20 @@ describe('C2 regression: inngest.send() failure after import job creation', () =
     await server.close()
   })
 
+  it('publish dispatch failing: a clear 503 is returned and the job stays publishable', async () => {
+    const logger = collectingLogger()
+    await start({ send: async () => { throw new Error('ECONNREFUSED talking to Inngest') } }, logger)
+    const imported = await t.pipeline.importDoc(DOC_URL, 'ram')
+    expect(imported.status).toBe('ready')
+
+    const res = await post(`/api/blog/${imported.id}/publish`, {})
+    expect(res.status).toBe(503)
+    expect((await res.json()).code).toBe('DISPATCH_FAILED')
+    expect(t.store.get(imported.id).status).toBe('ready')
+    expect(logger.entries.error.some((e) => e.msg === 'inngest dispatch failed for publish')).toBe(true)
+    await server.close()
+  })
+
   it('successful dispatch is unaffected by the new error handling', async () => {
     const inngest = fakeInngest()
     await start(inngest)

@@ -96,6 +96,22 @@ describe('HTTP API', () => {
     expect(res.headers.get('content-security-policy')).toMatch(/script-src 'self'/)
   })
 
+  it('does not list unset server settings to someone who is not signed in', async () => {
+    const auth = createAuth({ accounts: `ram:${hashPassword('a-long-password-1')}`, sessionSecret: secret, secureCookies: false })
+    const config = { ...t.config, google: { oauthClientId: 'x', oauthClientSecret: 'y', oauthRefreshToken: 'z' }, sanity: { token: '' }, sessionSecret: secret, accounts: 'ram:x' }
+    const s2 = http.createServer(createApp({ config, auth, pipeline: t.pipeline, store: t.store, docs: t.docs, logger: silentLogger }))
+    await new Promise((r) => s2.listen(0, '127.0.0.1', r))
+    const b2 = `http://127.0.0.1:${s2.address().port}`
+    try {
+      expect((await (await fetch(b2 + '/api/session')).json()).missingSettings).toEqual([])
+      const login = await fetch(b2 + '/api/login', { method: 'POST', headers: { 'content-type': 'application/json', 'x-publisher-request': '1' }, body: JSON.stringify({ name: 'ram', password: 'a-long-password-1' }) })
+      const cookie = login.headers.get('set-cookie').split(';')[0]
+      expect((await (await fetch(b2 + '/api/session', { headers: { cookie } })).json()).missingSettings).toContain('SANITY_WRITE_TOKEN')
+    } finally {
+      s2.close()
+    }
+  })
+
   it('requires sign-in for blog APIs', async () => {
     expect((await fetch(base + '/api/blog/history')).status).toBe(401)
     expect((await post('/api/blog/import', { url: 'x' })).status).toBe(401)

@@ -61,9 +61,15 @@ export function createDocsClient({ oauthClientId, oauthClientSecret, oauthRefres
     return cachedToken.token
   }
 
-  async function getDocument(documentId) {
+  // Content for publishing uses PREVIEW_WITHOUT_SUGGESTIONS: the document as if every pending
+  // suggestion were rejected. The default for an editor (SUGGESTIONS_INLINE) mixes unaccepted
+  // suggested text — and text suggested for deletion — into the content, which would then be
+  // published as if accepted. getDocumentStructure keeps the default view, because its indexes
+  // feed batchUpdate, which works on the document as stored (suggestions included).
+  async function getDocument(documentId, { suggestionsViewMode = 'PREVIEW_WITHOUT_SUGGESTIONS' } = {}) {
     const token = await accessToken()
-    const res = await fetchImpl(`${DOCS_API}${encodeURIComponent(documentId)}`, {
+    const query = suggestionsViewMode ? `?suggestionsViewMode=${suggestionsViewMode}` : ''
+    const res = await fetchImpl(`${DOCS_API}${encodeURIComponent(documentId)}${query}`, {
       headers: { authorization: `Bearer ${token}` },
     })
     if (res.status === 403 || res.status === 404) {
@@ -209,7 +215,7 @@ export function createDocsClient({ oauthClientId, oauthClientSecret, oauthRefres
    * batchUpdate's response does not report the new table's cell indices.
    */
   async function getDocumentStructure(documentId) {
-    return getDocument(documentId)
+    return getDocument(documentId, { suggestionsViewMode: null })
   }
 
   return { getDocument, createDocument, batchUpdate, getDocumentStructure }

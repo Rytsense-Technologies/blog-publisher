@@ -95,7 +95,14 @@ export async function processImages(items, { fetchImage, uploadImage, format, on
       errors.push(`${item.label}: ${err.message}`)
     }
     done++
-    onProgress?.(`${done}/${items.length} images processed`)
+    // Awaited: with the Neon store a stage write is a whole-row read-modify-write, so a progress
+    // write left running could land after (and undo) the writes that follow. Progress is display
+    // only, so a failed progress write never fails the images.
+    try {
+      await onProgress?.(`${done}/${items.length} images processed`)
+    } catch {
+      // ignore
+    }
   }
   return { ...out, errors }
 }

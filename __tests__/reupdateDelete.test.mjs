@@ -333,6 +333,39 @@ describe('Re-update — changing the region', () => {
     expect(stored.sanityDocumentId).toBe('post-global-reupdate-test-post')
     expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
   })
+
+  it('a region move keeps the fields the importer does not manage (e.g. reviewer, related posts)', async () => {
+    const { t, job } = await publishedSetup()
+    const old = t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')
+    old.reviewer = { _type: 'reference', _ref: 'author-reviewer' }
+    old.relatedPosts = [{ _type: 'reference', _ref: 'post-global-other', _key: 'k1' }]
+    t.docs.current = regionChangedDoc()
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+
+    await t.pipeline.applyReupdate(job.id, 'ram')
+    const moved = t.sanity.docs.find((d) => d._id === 'post-hvac-reupdate-test-post')
+    expect(moved.region).toBe('hvac')
+    expect(moved.reviewer).toEqual({ _type: 'reference', _ref: 'author-reviewer' })
+    expect(moved.relatedPosts).toHaveLength(1)
+    expect(t.sanity.lastMigrate.ifRevisionID).toBeTruthy()
+  })
+
+  it('a Studio edit to the old post between the final read and the move aborts it — nothing moved or deleted', async () => {
+    const { t, job } = await publishedSetup()
+    t.docs.current = regionChangedDoc()
+    await t.pipeline.fetchForReupdate(job.id, 'ram')
+    t.sanity.beforeCommit = async ({ id }) => {
+      const d = t.sanity.docs.find((x) => x._id === id)
+      if (d) d._rev = 'edited-in-studio'
+    }
+
+    await expect(t.pipeline.applyReupdate(job.id, 'ram')).rejects.toMatchObject({ code: 'REVISION_CHANGED' })
+    expect(t.sanity.docs.find((d) => d._id === 'post-global-reupdate-test-post')).toBeTruthy()
+    expect(t.sanity.docs.find((d) => d._id === 'post-hvac-reupdate-test-post')).toBeUndefined()
+    const stored = t.store.get(job.id)
+    expect(stored.region).toBe('global')
+    expect(stored.sanityDocumentId).toBe('post-global-reupdate-test-post')
+  })
 })
 
 describe('Delete', () => {

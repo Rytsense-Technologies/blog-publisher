@@ -40,6 +40,7 @@ describe('Neon job store — same contract as the JSON file store', () => {
     const b = await store.create({ title: 'second' })
     const listed = await store.list()
     expect(listed.map((j) => j.id)).toEqual([b.id, a.id])
+    expect((await store.list({ limit: 1 })).map((j) => j.id)).toEqual([b.id])
   })
 
   it('claim() is a compare-and-set: only the matching allowed status can transition, a second attempt is refused', async () => {

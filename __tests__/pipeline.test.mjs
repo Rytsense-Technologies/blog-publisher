@@ -300,6 +300,19 @@ describe('Sanity-only publishing', () => {
     expect(t.store.get(job.id).status).toBe('sanity_published')
   })
 
+  it('a failure while re-validate resets its stages never leaves the job stuck in "revalidating"', async () => {
+    const t = setup({ docJson: sampleBlogDoc({ meta: { Author: 'Nobody' } }) })
+    const job = await t.pipeline.importDoc(DOC_URL, 'ram')
+    const originalStage = t.store.stage
+    t.store.stage = () => {
+      throw new Error('transient store failure')
+    }
+    const after = await t.pipeline.revalidate(job.id)
+    t.store.stage = originalStage
+    expect(after.status).toBe('failed')
+    expect(after.lastError).toMatchObject({ recoverable: true, stage: 'import' })
+  })
+
   it('a crash while publishing becomes a retryable failure', async () => {
     const { pipeline, job, store, sanity } = await imported()
     sanity.findAuthor = async () => { throw new Error('socket hang up') }

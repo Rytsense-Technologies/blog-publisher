@@ -13,6 +13,22 @@
 import { inngest } from './client.mjs'
 import { redact, withRetries } from '../util/misc.mjs'
 
+/**
+ * Marks a job "failed" (recoverable) if it is still sitting in the busy status a run put it in.
+ * Used when a run ends without having recorded an outcome itself — its process was killed (e.g. a
+ * function timeout) or its own recovery write failed — so the job never stays stuck in
+ * "importing"/"publishing", which no other path (retry, delete) accepts. Never touches a job that
+ * has already moved on to another status.
+ */
+export async function markStuckJobFailed({ store, logger, jobId, busyStatus, stage, message, code }) {
+  const job = await store.get(jobId)
+  if (!job || job.status !== busyStatus) return false
+  const lastError = { message: redact(message), code, recoverable: true, stage }
+  await withRetries(() => store.update(jobId, { status: 'failed', lastError }))
+  logger.warn('stuck job marked failed', { job: jobId, busyStatus, code })
+  return true
+}
+
 export function createImportHandler({ pipeline, store, logger }) {
   return async function importAndAnalyzeHandler({ event, step }) {
     const { jobId } = event.data
@@ -25,7 +41,20 @@ export function createImportHandler({ pipeline, store, logger }) {
       try {
         await pipeline.runAnalysis(job)
       } catch (err) {
-        await store.update(jobId, { status: 'failed', lastError: { message: err.message, code: err.code, recoverable: true, stage: 'import' } })
+        const lastError = { message: redact(err.message), code: err.code, recoverable: true, stage: 'import' }
+        try {
+          await withRetries(() => store.update(jobId, { status: 'failed', lastError }))
+        } catch (recoveryErr) {
+          // Same rule as publish below: never report a job left in "importing" as handled.
+          // Throwing lets Inngest retry; if every retry fails, the onFailure handler (see
+          // createInngestFunctions) marks the job failed.
+          logger.error('import recovery update failed — job may be stuck in "importing"', {
+            job: jobId,
+            originalError: lastError.message,
+            recoveryError: redact(recoveryErr.message),
+          })
+          throw recoveryErr
+        }
       }
       return { jobId }
     })
@@ -33,13 +62,23 @@ export function createImportHandler({ pipeline, store, logger }) {
 }
 
 export function createPublishHandler({ pipeline, store, logger }) {
-  return async function publishJobHandler({ event, step }) {
+  return async function publishJobHandler({ event, step, attempt = 0 }) {
     const { jobId, user } = event.data
     return step.run('publish', async () => {
       const job = await store.get(jobId)
       if (!job) {
         logger.warn('publish event for a job that no longer exists', { jobId })
         return { jobId, skipped: true, reason: 'NOT_FOUND' }
+      }
+      // A retry of this same run (attempt > 0) that finds the job still "publishing": the earlier
+      // attempt claimed it and died before recording an outcome (killed by a timeout, or its
+      // recovery write failed). `singleton` means no other run for this job can be running, so
+      // the claim is ours and stale. Record it as a retryable failure instead of skipping and
+      // leaving the job stuck; a later "Retry publish" re-runs it safely (a document an earlier
+      // attempt already created is adopted, never created twice — see pipeline.mjs).
+      if (attempt > 0 && job.status === 'publishing') {
+        await markStuckJobFailed({ store, logger, jobId, busyStatus: 'publishing', stage: 'unknown', code: 'INTERRUPTED', message: 'Publishing was interrupted before it finished. Click "Retry publish".' })
+        return { jobId, skipped: true, reason: 'INTERRUPTED' }
       }
       const problem = pipeline.checkPublishable(job)
       if (problem) return { jobId, skipped: true, reason: problem.code }
@@ -82,6 +121,24 @@ export function createPublishHandler({ pipeline, store, logger }) {
   }
 }
 
+/**
+ * Runs once Inngest has given up on a run (every retry failed). Inngest passes the original
+ * triggering event as `event.data.event`. Leaves the job "failed" (recoverable) if it is still
+ * in the busy status the run put it in, so it never stays stuck there.
+ */
+export function createFailureHandler({ store, logger }, { busyStatus, stage }) {
+  return async function onFailure({ event, error }) {
+    const jobId = event?.data?.event?.data?.jobId
+    if (!jobId) return
+    try {
+      await markStuckJobFailed({ store, logger, jobId, busyStatus, stage, code: 'CRASH', message: error?.message || 'The background job failed.' })
+    } catch (err) {
+      logger.error('onFailure could not mark the job failed — it may be stuck', { job: jobId, busyStatus, error: redact(err?.message) })
+      throw err
+    }
+  }
+}
+
 export function createInngestFunctions(deps) {
   const importAndAnalyze = inngest.createFunction(
     {
@@ -90,6 +147,7 @@ export function createInngestFunctions(deps) {
       // One analysis run per job at a time; a duplicate event for the same job is skipped rather
       // than queued behind the first (it would just redo work that's already in flight).
       singleton: { key: 'event.data.jobId', mode: 'skip' },
+      onFailure: createFailureHandler(deps, { busyStatus: 'importing', stage: 'import' }),
     },
     createImportHandler(deps),
   )
@@ -98,6 +156,7 @@ export function createInngestFunctions(deps) {
       id: 'blog-publish',
       triggers: [{ event: 'blog/publish.requested' }],
       singleton: { key: 'event.data.jobId', mode: 'skip' },
+      onFailure: createFailureHandler(deps, { busyStatus: 'publishing', stage: 'unknown' }),
     },
     createPublishHandler(deps),
   )
